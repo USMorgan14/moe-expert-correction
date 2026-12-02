@@ -169,6 +169,21 @@ The server speaks the OpenAI API at `http://127.0.0.1:8080/v1`, so most chat app
 | `*.cs`, `KillTests.csproj`, `run-*.ps1` | The research harness used to test the idea before building it (GPU polling, memory bandwidth, the lag emulator) |
 | `LAB-NOTES.md` | The full lab notebook: every experiment, number and dead end |
 
+## Related work
+
+Splitting mixture-of-experts models between a GPU and a CPU, and mixing expert precisions, are active areas. This project is a working prototype of one combination of those ideas; it does not claim to be first. How it compares with the projects closest to it:
+
+| Project | What it does | How this project differs |
+| --- | --- | --- |
+| llama.cpp `--n-cpu-moe`, [ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp) tensor overrides | Keep chosen layers' experts in system RAM and run them on the CPU at full precision | Here every expert also runs on the GPU at 2 bits; the CPU only adds corrections for the top 3, and the GPU never waits for a whole layer |
+| [KTransformers](https://github.com/kvcache-ai/ktransformers) (SOSP '25) | Runs the experts on the CPU with optimized AMX/AVX-512 kernels, attention and shared experts on the GPU; frequently used experts can be placed on the GPU | Aimed at much larger models on machines with large RAM. Here the GPU holds a complete low-bit copy, and the CPU computes 3 of the 8 experts per layer as corrections |
+| [HOBBIT](https://arxiv.org/abs/2411.01433) (2024, built on llama.cpp) | When an expert is not cached on the GPU, loads a low-precision version of it instead, if it is less important | HOBBIT moves expert weights over PCIe and picks precision on cache misses. Here no weights move while generating: the 2-bit copy stays in VRAM, the 4-bit copy in RAM, and the CPU computes |
+| [RapidMoE](https://arxiv.org/abs/2610.01265) (EuroSys 2027) | "Residual offloading": splits each MoE layer's computation into two paths matched to the strengths of each processor | From its abstract, the closest published idea. Not yet compared in detail |
+| [Low-rank compensation](https://arxiv.org/abs/2512.17073) (2025) | Low-bit experts plus small low-rank compensators sent to the GPU, restoring precision for the top-ranked expert | Also "fix the most important experts", but with an approximate correction on the GPU; here the CPU recomputes the top experts exactly at 4 bits |
+| PowerInfer (2023) | Keeps frequently active ("hot") neurons on the GPU and the rest on the CPU, for dense models | Works per neuron in dense models; this works per expert in MoE models |
+
+Two parts may be less common: the hand-off within a single layer, where a Vulkan shader waits on CPU results through shared memory with no driver calls, and running it all on a consumer Intel Arc GPU under Windows. If you know of closer work, please open an issue.
+
 ## License
 
 MIT (see [LICENSE](LICENSE)), the same as llama.cpp. The models are downloaded separately and come under their own licenses (Qwen's models are Apache 2.0).
