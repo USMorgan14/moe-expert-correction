@@ -1,0 +1,20 @@
+# Built by the setup: llama.cpp, models, work files and this PC's settings
+kt-install/
+kt-config.json
+kt-config-*.json
+setup-state.json
+mcp-search.json
+
+# The start/stop window and its files
+LLM Server.exe
+LLM Server.ini
+LLM Server.log
+
+# Build output and results
+bin/
+obj/
+results/
+*.zip
+*.log
+*.out
+*.gguf

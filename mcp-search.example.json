@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "ddg": {
+      "command": "C:\\path\\to\\duckduckgo-mcp-server.exe",
+      "args": ["--search-backend", "curl", "--fetch-backend", "auto"]
+    }
+  }
+}
