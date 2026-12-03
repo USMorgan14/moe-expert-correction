@@ -1,4 +1,4 @@
-// LLM Server.exe: a small window that starts and stops llama-server through run-kt-server.ps1 (in the exe's folder).
+﻿// LLM Server.exe: a small window that starts and stops llama-server through run-kt-server.ps1 (in the exe's folder).
 // Build: killtests\launcher\build-launcher.ps1 (the C# 5 compiler that ships with Windows, no SDK needed).
 using System;
 using System.Collections.Generic;
@@ -60,7 +60,11 @@ class MainForm : Form
     static readonly int[] CorrValues = { 3, 2, 0 };
     static readonly string[] CtxNames = { "16K tokens", "32K tokens", "64K tokens" };
     static readonly int[] CtxValues = { 16384, 32768, 65536 };
-    static readonly string[] CacheNames = { "Auto (q8_0 above 32K)", "f16", "q8_0" };
+    // Auto keeps the server under the ~10 GB the driver lets it hold on a 12 GB card; past that, buffers spill
+    // to system memory and decoding drops ~6x (32K f16: 12 tok/s, 32K q8_0: 58 tok/s on the B580, 3 Dec)
+    // Auto: f16 up to 16K, q8_0 at 32K, q4_0 at 64K
+    static readonly string[] CacheNames = { "Auto (sized to fit)", "f16", "q8_0", "q4_0" };
+    bool spillChecked;
 
     public MainForm()
     {
@@ -212,6 +216,7 @@ class MainForm : Form
             var others = OurServers();
             bool any = others.Count > 0;
             foreach (var o in others) o.Dispose();
+            if (code == 200 && OwnRunning && !spillChecked) { spillChecked = true; CheckSpill(); }
             if (code == 200)
                 SetStatus("Running: chat at http://127.0.0.1:" + p + "  (API: http://127.0.0.1:" + p + "/v1)", Color.SeaGreen, false, true, true);
             else if (code > 0)
@@ -222,6 +227,37 @@ class MainForm : Form
                 SetStatus("A llama-server from this build is running on another port", Color.DarkOrange, false, true);
             else
                 SetStatus("Stopped", Color.DimGray, true, false);
+        }, TaskScheduler.FromCurrentSynchronizationContext());
+    }
+
+    // Once the model is loaded: how much of the server's GPU memory Windows put in system RAM. Healthy starts on
+    // the B580 showed 90-150 MB there; slow ones 280 MB and up.
+    void CheckSpill()
+    {
+        Task.Run(() =>
+        {
+            double shared = 0;
+            var servers = OurServers();
+            try
+            {
+                var cat = new PerformanceCounterCategory("GPU Process Memory");
+                var names = cat.GetInstanceNames();
+                foreach (var s in servers)
+                    foreach (var n in names)
+                        if (n.StartsWith("pid_" + s.Id + "_"))
+                            using (var c = new PerformanceCounter("GPU Process Memory", "Shared Usage", n, true)) shared += c.NextValue();
+            }
+            catch { return -1.0; }
+            finally { foreach (var s in servers) s.Dispose(); }
+            return shared / (1024 * 1024);
+        }).ContinueWith(t =>
+        {
+            if (IsDisposed || t.Result < 0) return;
+            if (t.Result > 200)
+                AppendLog(string.Format("WARNING: {0:N0} MB of the server's GPU memory is in system RAM, so replies will be slow. " +
+                    "Stop and start again with a smaller context or KV cache (Auto picks one that fits), and close other programs that use the GPU.", t.Result));
+            else
+                AppendLog(string.Format("GPU memory check: OK ({0:N0} MB in system RAM)", t.Result));
         }, TaskScheduler.FromCurrentSynchronizationContext());
     }
 
@@ -254,7 +290,8 @@ class MainForm : Form
         SaveSettings();
         var m = (ModelChoice)model.SelectedItem;
         int context = CtxValues[ctx.SelectedIndex];
-        string cacheType = cache.SelectedIndex == 0 ? (context > 32768 ? "q8_0" : "f16") : (string)cache.SelectedItem;
+        string cacheType = cache.SelectedIndex == 0 ? (context > 32768 ? "q4_0" : context > 16384 ? "q8_0" : "f16") : (string)cache.SelectedItem;
+        spillChecked = false;
 
         var a = new StringBuilder();   // the script's parameters
         if (m.Config != null) a.Append(" -Config \"").Append(m.Config).Append('"');

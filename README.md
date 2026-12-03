@@ -130,7 +130,7 @@ This creates `LLM Server.exe` next to `run-kt-server.ps1`, using the C# compiler
 | Model | Qwen3.5-35B-A3B, or Qwen3-30B-A3B Instruct / Thinking if you set them up |
 | Corrections | r = 3 (best quality), r = 2 (a bit faster) or off (fastest, 2-bit only) |
 | Context | How much conversation the model remembers: 16K, 32K or 64K tokens |
-| KV cache | Auto uses a smaller cache format above 32K so 64K fits |
+| KV cache | Auto picks a smaller cache format at 32K and 64K so everything stays on the GPU. If the server's memory spills into system RAM, replies get about 6x slower, and the window warns you |
 | Exact prompts | Reads your messages with the 4-bit experts: better answers, about 2 s more per message |
 | Turn off thinking | Qwen3.5 answers directly instead of reasoning first |
 | Web search | Lets the model search the web (needs `mcp-search.json`; see below) |
