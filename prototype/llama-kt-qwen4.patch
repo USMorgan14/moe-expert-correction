@@ -1,0 +1,3182 @@
+diff --git a/ggml/include/ggml-vulkan.h b/ggml/include/ggml-vulkan.h
+index ed5ea5f..de1a000 100644
+--- a/ggml/include/ggml-vulkan.h
++++ b/ggml/include/ggml-vulkan.h
+@@ -24,6 +24,18 @@ GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_vk_host_buffer_type(voi
+ 
+ GGML_BACKEND_API ggml_backend_reg_t ggml_backend_vk_reg(void);
+ 
++// Synchronous expert correction prototype (ggml-vulkan-kt.cpp): the GPU runs coarse routed experts, a CPU worker
++// computes the top-r gated experts per token from q4_gguf_path, and the GPU swaps them in before the layer output is
++// used. Also configurable with LLAMA_KT_* environment variables. init returns 0 on success; calling it again only
++// changes r. set_r(0) turns the hooks off. get_stats fills up to n counters and returns how many exist.
++GGML_BACKEND_API int  ggml_backend_vk_kt_init(const char * q4_gguf_path, int r, int n_threads);
++GGML_BACKEND_API void ggml_backend_vk_kt_set_r(int r);
++GGML_BACKEND_API int  ggml_backend_vk_kt_get_stats(double * out, int n);
++GGML_BACKEND_API void ggml_backend_vk_kt_reset_stats(void);
++// tuning switches (also LLAMA_KT_PF, LLAMA_KT_FUSE, LLAMA_KT_AFFINITY) and a CPU-only benchmark of the correction work
++GGML_BACKEND_API void ggml_backend_vk_kt_set_tuning(int pf_bytes, int fuse, int affinity);
++GGML_BACKEND_API int  ggml_backend_vk_kt_bench(int r, int n_threads, int n_iter, double * out, int n_out);
++
+ #ifdef  __cplusplus
+ }
+ #endif
+diff --git a/ggml/src/ggml-vulkan/CMakeLists.txt b/ggml/src/ggml-vulkan/CMakeLists.txt
+index d8fa6ef..d4e43c5 100644
+--- a/ggml/src/ggml-vulkan/CMakeLists.txt
++++ b/ggml/src/ggml-vulkan/CMakeLists.txt
+@@ -73,8 +73,17 @@ if (Vulkan_FOUND)
+                              ggml-vulkan-buffers.cpp
+                              ggml-vulkan-comm.cpp
+                              ggml-vulkan-debug.cpp
++                             ggml-vulkan-kt.cpp
++                             ggml-vulkan-kt-avx2.cpp
+                             )
+ 
++    # the expert correction's CPU kernels; called only after a run-time check for AVX2, FMA and F16C
++    if (MSVC)
++        set_source_files_properties(ggml-vulkan-kt-avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
++    else()
++        set_source_files_properties(ggml-vulkan-kt-avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
++    endif()
++
+     # hide symbols, so dlclosed duplicate copies cannot interpose them
+     set_target_properties(ggml-vulkan PROPERTIES
+                           CXX_VISIBILITY_PRESET hidden
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-common.h b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+index 4941d47..a8380b2 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-common.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+@@ -222,6 +222,12 @@ bool ggml_vk_can_fuse_rms_norm_mul_rope(ggml_backend_vk_context * ctx, const str
+ uint32_t ggml_vk_fuse_multi_add(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx);
+ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, struct ggml_backend_graph_optimize_params * params);
+ 
++// synchronous expert correction (ggml-vulkan-kt.cpp)
++void ggml_vk_kt_graph_begin(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph);
++void ggml_vk_kt_before_node(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_cgraph * cgraph, int node_idx);
++void ggml_vk_kt_after_node(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_cgraph * cgraph, int node_idx);
++void ggml_vk_kt_graph_end(ggml_backend_vk_context * ctx);
++
+ // backend
+ bool ggml_backend_buffer_is_vk(ggml_backend_buffer_t buffer);
+ void ggml_backend_vk_buffer_free_buffer(ggml_backend_buffer_t buffer);
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-kt-avx2.cpp b/ggml/src/ggml-vulkan/ggml-vulkan-kt-avx2.cpp
+new file mode 100644
+index 0000000..a8f8ae8
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-kt-avx2.cpp
+@@ -0,0 +1,141 @@
++// AVX2 kernels for the expert correction's CPU worker (ggml-vulkan-kt.cpp). This file is built with AVX2, FMA and
++// F16C enabled; the worker calls it only after checking that the CPU has them (ggml_vk_kt_avx2_usable).
++//
++// The down projection of Qwen3.5-35B-A3B's experts has rows of only 512 values (two Q5_K superblocks), so ggml-cpu's
++// one-row vec_dot spends much of its time on the call, on a variable-count shift per 32 values for the fifth bit, and
++// on two horizontal adds per superblock for the mins. dot_q5_K_rows runs a thread's whole slice of rows in one call:
++// the activation's per-block sums are computed once, the shifts are constants, and the mins accumulate in a vector.
++
++#include <immintrin.h>
++
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++
++namespace {
++
++struct block_q5_K {
++    uint16_t d, dmin;
++    uint8_t  scales[12];
++    uint8_t  qh[32];
++    uint8_t  qs[128];
++};
++static_assert(sizeof(block_q5_K) == 176, "block_q5_K");
++
++struct block_q8_K {
++    float   d;
++    int8_t  qs[256];
++    int16_t bsums[16];
++};
++static_assert(sizeof(block_q8_K) == 292, "block_q8_K");
++
++// broadcast 16-bit scale k of a register to every lane (ggml's get_scale_shuffle_k4)
++alignas(32) const uint8_t k_shuffle[256] = {
++     0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
++     2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3,
++     4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5,
++     6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7,
++     8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9,
++    10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11,
++    12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,
++    14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,
++};
++
++inline __m256i shuffle_k(int k) {
++    return _mm256_load_si256((const __m256i *) k_shuffle + k);
++}
++
++inline void unpack_scales(const uint8_t * s, uint32_t utmp[4]) {
++    const uint32_t kmask1 = 0x3f3f3f3f, kmask2 = 0x0f0f0f0f, kmask3 = 0x03030303;
++    memcpy(utmp, s, 12);
++    utmp[3] = ((utmp[2] >> 4) & kmask2) | (((utmp[1] >> 6) & kmask3) << 4);
++    const uint32_t uaux = utmp[1] & kmask1;
++    utmp[1] = (utmp[2] & kmask2) | (((utmp[0] >> 6) & kmask3) << 4);
++    utmp[2] = uaux;
++    utmp[0] &= kmask1;
++}
++
++inline float fp16_to_fp32(uint16_t h) {  // F16C; MSVC has no _cvtsh_ss
++    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(h)));
++}
++
++inline float hsum8(__m256 x) {  // ggml's hsum_float_8
++    __m128 r = _mm256_extractf128_ps(x, 1);
++    r = _mm_add_ps(r, _mm256_castps256_ps128(x));
++    r = _mm_add_ps(r, _mm_movehl_ps(r, r));
++    r = _mm_add_ss(r, _mm_movehdup_ps(r));
++    return _mm_cvtss_f32(r);
++}
++
++inline float hsum4(__m128 r) {
++    r = _mm_add_ps(r, _mm_movehl_ps(r, r));
++    r = _mm_add_ss(r, _mm_movehdup_ps(r));
++    return _mm_cvtss_f32(r);
++}
++
++// moves bit (4 - S) of every byte to bit 4; 16-bit shifts by at most 4 keep each byte's bits inside its byte
++template <int S> inline __m256i to_bit4(__m256i v) {
++    if constexpr (S > 0) {
++        return _mm256_slli_epi16(v, S);
++    } else if constexpr (S < 0) {
++        return _mm256_srli_epi16(v, -S);
++    } else {
++        return v;
++    }
++}
++
++// 64 values of one superblock: low nibbles with bit 2J of qh, high nibbles with bit 2J + 1
++template <int J> inline __m256i q5_step(const block_q5_K & b, __m256i hbits, __m256i scales, const int8_t * q8, __m256i sumi) {
++    const __m256i m4 = _mm256_set1_epi8(0x0F), m16 = _mm256_set1_epi8(0x10);
++    const __m256i bits = _mm256_loadu_si256((const __m256i *) (b.qs + 32 * J));
++    const __m256i q0 = _mm256_or_si256(_mm256_and_si256(bits, m4), _mm256_and_si256(to_bit4<4 - 2 * J>(hbits), m16));
++    const __m256i q1 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(bits, 4), m4), _mm256_and_si256(to_bit4<3 - 2 * J>(hbits), m16));
++    const __m256i p0 = _mm256_madd_epi16(_mm256_shuffle_epi8(scales, shuffle_k(2 * J)),
++                                         _mm256_maddubs_epi16(q0, _mm256_loadu_si256((const __m256i *) (q8 + 64 * J))));
++    const __m256i p1 = _mm256_madd_epi16(_mm256_shuffle_epi8(scales, shuffle_k(2 * J + 1)),
++                                         _mm256_maddubs_epi16(q1, _mm256_loadu_si256((const __m256i *) (q8 + 64 * J + 32))));
++    return _mm256_add_epi32(sumi, _mm256_add_epi32(p0, p1));
++}
++
++} // namespace
++
++// out[r] += g * dot(row r, a) for nrows rows of nb Q5_K superblocks; row r starts at w + r * row_bytes, a holds nb Q8_K
++// blocks (nb <= 16). pf > 0 prefetches each row's lines that many bytes ahead.
++void ggml_vk_kt_dot_q5_K_rows(const uint8_t * w, size_t row_bytes, int nrows, int nb, const void * act, float g, float * out, int pf) {
++    const block_q8_K * a = (const block_q8_K *) act;
++    __m128i q8s[16];
++    for (int i = 0; i < nb && i < 16; i++) {
++        const __m256i bs = _mm256_loadu_si256((const __m256i *) a[i].bsums);
++        q8s[i] = _mm_hadd_epi16(_mm256_castsi256_si128(bs), _mm256_extracti128_si256(bs, 1));
++    }
++    for (int r = 0; r < nrows; r++) {
++        const block_q5_K * x = (const block_q5_K *) (w + (size_t) r * row_bytes);
++        if (pf > 0) {
++            const char * p = (const char *) x + pf;
++            for (size_t o = 0; o < row_bytes; o += 64) {
++                _mm_prefetch(p + o, _MM_HINT_T0);
++            }
++        }
++        __m256 acc = _mm256_setzero_ps();
++        __m128 accm = _mm_setzero_ps();
++        for (int i = 0; i < nb; i++) {
++            const block_q5_K & b = x[i];
++            const float d    =  a[i].d * fp16_to_fp32(b.d);
++            const float dmin = -a[i].d * fp16_to_fp32(b.dmin);
++            uint32_t utmp[4];
++            unpack_scales(b.scales, utmp);
++            const __m256i ms = _mm256_cvtepu8_epi16(_mm_set_epi32((int) utmp[3], (int) utmp[2], (int) utmp[1], (int) utmp[0]));
++            const __m128i prod = _mm_madd_epi16(_mm256_extracti128_si256(ms, 1), q8s[i]);
++            accm = _mm_fmadd_ps(_mm_set1_ps(dmin), _mm_cvtepi32_ps(prod), accm);
++            const __m256i scales = _mm256_broadcastsi128_si256(_mm256_castsi256_si128(ms));
++            const __m256i hbits = _mm256_loadu_si256((const __m256i *) b.qh);
++            __m256i sumi = _mm256_setzero_si256();
++            sumi = q5_step<0>(b, hbits, scales, a[i].qs, sumi);
++            sumi = q5_step<1>(b, hbits, scales, a[i].qs, sumi);
++            sumi = q5_step<2>(b, hbits, scales, a[i].qs, sumi);
++            sumi = q5_step<3>(b, hbits, scales, a[i].qs, sumi);
++            acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi), acc);
++        }
++        out[r] += g * (hsum8(acc) + hsum4(accm));
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-kt.cpp b/ggml/src/ggml-vulkan/ggml-vulkan-kt.cpp
+new file mode 100644
+index 0000000..507bb30
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-kt.cpp
+@@ -0,0 +1,1843 @@
++// Synchronous expert correction for MoE models: the week-4 prototype of "defer the correction, not the expert".
++//
++// The GPU runs every routed expert from a coarse (~2-bit) copy in VRAM. For each MoE layer of a small ubatch:
++//   1. right after the router, kt_export.comp copies the layer's expert input x, chosen expert ids and gates into
++//      host memory and publishes the request (each invocation stores the sequence number into its own trailer);
++//   2. a CPU worker computes the top-r gated experts at Q4 from a memory-mapped Q4 GGUF with ggml-cpu's vec_dot
++//      kernels, while the GPU runs the coarse experts and the shared expert;
++//   3. just before ffn_moe_out is consumed, kt_apply.comp spins on the answer in device-local host-visible memory
++//      (the BAR) and swaps the coarse contributions of those experts for the Q4 ones.
++// The hooks find each layer's tensors by name, so llama.cpp's graph and op set are untouched. Layers whose experts run
++// on another backend (--n-cpu-moe) are not touched, and neither are ubatches above LLAMA_KT_MAX_T tokens.
++//
++// Configuration, read once from the environment (or set with ggml_backend_vk_kt_init):
++//   LLAMA_KT_Q4        GGUF holding blk.N.ffn_{gate,up,down}_exps.weight to correct with (required)
++//   LLAMA_KT_R         experts corrected per token and layer (default 2; 0 turns the hooks off)
++//   LLAMA_KT_THREADS   CPU threads computing them (default 8)
++//   LLAMA_KT_MAX_T     largest ubatch that is corrected (default 16)
++//   LLAMA_KT_POLLS     GPU poll budget per layer before it keeps the coarse output (default 150000, ~25 ms)
++//   LLAMA_KT_LAYERS    layers to correct, e.g. "8-39" or "0,2,4-7" (default all)
++//   LLAMA_KT_DRY       1: run the hand-off but answer with no corrections (measures the overhead)
++//   LLAMA_KT_PREFETCH  1 (default) reads the corrected layers' Q4 experts into RAM in the background at start-up,
++//                      2 does it before the first graph runs, 0 skips it
++//   LLAMA_KT_SPIN_US   how long idle CPU threads spin before they sleep (default 3000)
++//   LLAMA_KT_LOCK      1 locks the prefetched Q4 experts in RAM (no working-set trimming, no soft page faults)
++//   LLAMA_KT_AFFINITY  1 (default) pins the worker's threads, one per physical core, starting at core 1; 0 leaves them free
++//   LLAMA_KT_PF        software prefetch distance in bytes ahead of each weight row (default 1024; 0 = none)
++//   LLAMA_KT_FUSE      1 folds the activation into the gate/up pass (saves a fork-join; no gain measured)
++//   LLAMA_KT_PREDICT   K > 0: after answering a one-token request, apply the next layer's router to this layer's
++//                      expert input and prefetch the K experts it ranks highest into the CPU caches while the GPU
++//                      runs that layer's attention, so most of the next request reads L3 instead of DRAM (default 3;
++//                      0 turns it off; 4 was best before the B580 kernels got faster and the gap between layers shrank)
++//   LLAMA_KT_R_MIN, LLAMA_KT_GATE_MIN  past the first R_MIN experts of a token, correct one only if its normalized
++//                      gate is at least GATE_MIN (defaults: all r, 0)
++//   LLAMA_KT_FAST_DOWN 1 (default): Q5_K down projections use the AVX2 kernel in ggml-vulkan-kt-avx2.cpp when the CPU
++//                      has AVX2, FMA and F16C; 0 keeps ggml-cpu's vec_dot
++
++#include "ggml-vulkan-common.h"
++#include "gguf.h"
++
++#ifdef _WIN32
++#    define WIN32_LEAN_AND_MEAN
++#    ifndef NOMINMAX
++#        define NOMINMAX
++#    endif
++#    include <windows.h>
++#    pragma comment(lib, "synchronization.lib")
++#endif
++
++#include <immintrin.h>
++#ifdef _MSC_VER
++#    include <intrin.h>
++#endif
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <cstring>
++#include <mutex>
++#include <random>
++#include <string>
++#include <thread>
++#include <vector>
++
++// ggml-vulkan-kt-avx2.cpp
++void ggml_vk_kt_dot_q5_K_rows(const uint8_t * w, size_t row_bytes, int nrows, int nb, const void * act, float g, float * out, int pf);
++
++namespace {
++
++// mirrors struct ggml_type_traits_cpu in ggml-cpu.h; resolved from ggml-cpu at run time so this backend does not
++// link against another backend
++struct cpu_traits {
++    void (*from_float)(const float * x, void * y, int64_t k);
++    void (*vec_dot)(int n, float * s, size_t bs, const void * x, size_t bx, const void * y, size_t by, int nrc);
++    ggml_type vec_dot_type;
++    int64_t   nrows;
++};
++typedef const cpu_traits * (*get_traits_fn)(ggml_type);
++typedef void (*cpu_init_fn)(void);
++
++// one expert tensor of one layer: ne0 = cols, ne1 = rows, ne2 = experts
++struct expert_mat {
++    const uint8_t *    data = nullptr;
++    ggml_type          type = GGML_TYPE_COUNT;
++    int64_t            cols = 0, rows = 0, n_expert = 0;
++    size_t             row_bytes = 0, expert_bytes = 0;
++    const cpu_traits * tr  = nullptr;  // kernels of the weight type
++    const cpu_traits * qtr = nullptr;  // kernels of its activation type (from_float quantizes x)
++    size_t             q_bytes = 0;    // one activation row of cols values in the activation type
++
++    const uint8_t * row(int e, int64_t r) const { return data + (size_t) e * expert_bytes + (size_t) r * row_bytes; }
++};
++
++struct layer_weights {
++    bool       ok = false;
++    expert_mat gate, up, down;
++    const float * router = nullptr;  // ffn_gate_inp [n_expert][n_embd], F32, if the file has it
++    const float * norm   = nullptr;  // post_attention_norm [n_embd], F32: the router's input is rms-normed h times this
++    std::vector<uint8_t> pred;       // LLAMA_KT_PREDICT: router rows in Q8_0, rescaled to read the previous layer's input
++};
++
++struct work_pair {
++    int   t, k, e;
++    float g;
++};
++
++// LLAMA_KT_AFFINITY=1: thread i of the worker runs on physical core (i + 1) mod cores, first on each core's first
++// logical processor and, past one thread per core, on its next one. The cores come from Windows' topology (fastest
++// first, so E-cores last), so this holds with or without SMT. The first core is the last to get a thread, so
++// llama.cpp's main thread keeps it.
++int g_affinity = 0;
++// LLAMA_KT_PF: software prefetch distance in bytes ahead of the row being read (0 = none)
++int64_t g_pf = 0;
++// LLAMA_KT_FUSE=1: the gate/up threads apply the activation to their own rows, and the down threads quantize it,
++// which saves one fork-join per request
++int g_fuse = 0;
++// LLAMA_KT_FAST_DOWN (default 1): Q5_K down projections run ggml_vk_kt_dot_q5_K_rows (ggml-vulkan-kt-avx2.cpp) when the
++// CPU has AVX2, FMA and F16C, instead of one ggml-cpu vec_dot call per 512-value row
++int g_fast_down = 0;
++
++// LLAMA_KT_R_MIN (default: r) and LLAMA_KT_GATE_MIN (default 0): the first R_MIN of a token's top-r experts are always
++// corrected; each one after that only if its normalized gate is at least GATE_MIN, so light experts stay coarse
++int g_r_min = 32;
++float g_gate_min = 0.0f;
++
++bool cpu_has_avx2_fma_f16c() {
++#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
++    int r[4];
++    __cpuid(r, 0);
++    if (r[0] < 7) {
++        return false;
++    }
++    __cpuid(r, 1);
++    const bool fma = (r[2] >> 12) & 1, osxsave = (r[2] >> 27) & 1, avx = (r[2] >> 28) & 1, f16c = (r[2] >> 29) & 1;
++    if (!(fma && osxsave && avx && f16c) || (_xgetbv(0) & 6) != 6) {
++        return false;
++    }
++    __cpuidex(r, 7, 0);
++    return (r[1] >> 5) & 1;
++#elif defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
++    __builtin_cpu_init();
++    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c");
++#else
++    return false;
++#endif
++}
++
++#ifdef _WIN32
++// The physical cores of processor group 0 and their logical processors, as Windows reports them: fastest cores first
++// (highest efficiency class, so P-cores before E-cores), otherwise in Windows' order. Works with or without SMT.
++struct cpu_core { int eff; std::vector<int> lps; };
++const std::vector<cpu_core> & cpu_cores() {
++    static const std::vector<cpu_core> cores = [] {
++        std::vector<cpu_core> v;
++        DWORD len = 0;
++        GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
++        std::vector<uint8_t> buf(len);
++        if (len && GetLogicalProcessorInformationEx(RelationProcessorCore, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) buf.data(), &len)) {
++            for (DWORD off = 0; off < len;) {
++                const auto * info = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *) (buf.data() + off);
++                if (info->Relationship == RelationProcessorCore && info->Processor.GroupCount >= 1 && info->Processor.GroupMask[0].Group == 0) {
++                    cpu_core c = { (int) info->Processor.EfficiencyClass, {} };
++                    for (int b = 0; b < 64; b++) {
++                        if (info->Processor.GroupMask[0].Mask & ((KAFFINITY) 1 << b)) {
++                            c.lps.push_back(b);
++                        }
++                    }
++                    if (!c.lps.empty()) {
++                        v.push_back(c);
++                    }
++                }
++                off += info->Size;
++            }
++        }
++        std::stable_sort(v.begin(), v.end(), [](const cpu_core & a, const cpu_core & b) { return a.eff > b.eff; });
++        return v;
++    }();
++    return cores;
++}
++
++// logical processor for worker thread i: core (i + 1) mod cores, on its first logical processor first and, past one
++// thread per core, on its next one; the first core is the last to get a thread, so llama.cpp's main thread keeps it
++int worker_lp(int i) {
++    const auto & cores = cpu_cores();
++    if (cores.size() < 2) {
++        return -1;
++    }
++    const size_t n = cores.size();
++    const cpu_core & c = cores[(size_t) (i + 1) % n];
++    return c.lps[((size_t) (i + 1) / n) % c.lps.size()];
++}
++#endif
++
++void pin_thread(int i) {
++#ifdef _WIN32
++    if (!g_affinity) {
++        return;
++    }
++    const int lp = worker_lp(i);
++    if (lp >= 0) {
++        SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR) 1 << lp);
++    }
++#else
++    GGML_UNUSED(i);
++#endif
++}
++
++inline void prefetch_row(const uint8_t * row, size_t bytes) {
++    if (g_pf <= 0) {
++        return;
++    }
++    const char * p = (const char *) row + g_pf;
++    for (size_t o = 0; o < bytes; o += 64) {
++        _mm_prefetch(p + o, _MM_HINT_T0);
++    }
++}
++
++// spinning fork-join pool; thread 0 is the caller
++struct spin_pool {
++    int n = 1;
++    std::vector<std::thread> threads;
++    alignas(64) std::atomic<uint32_t> gen {0};
++    alignas(64) std::atomic<int> done {0};
++    alignas(64) std::atomic<int> sleepers {0};
++    void (*fn)(void *, int, int) = nullptr;
++    void * arg = nullptr;
++    std::atomic<bool> quit {false};
++    int64_t spin_ns = 3000000;
++
++    void start(int n_threads, int64_t spin_us) {
++        n = std::max(1, n_threads);
++        spin_ns = spin_us * 1000;
++        // each helper starts from the generation current now, not when its thread first runs: a job posted before
++        // a new thread gets going must still count as new to it, or run() waits for that thread forever
++        const uint32_t g0 = gen.load(std::memory_order_acquire);
++        for (int i = 1; i < n; i++) {
++            threads.emplace_back([this, i, g0] { helper(i, g0); });
++        }
++    }
++
++    void helper(int tid, uint32_t seen) {
++#ifdef _WIN32
++        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
++#endif
++        pin_thread(tid);
++        auto t_idle = std::chrono::steady_clock::now();
++        for (;;) {
++            uint32_t cur;
++            int spins = 0;
++            while ((cur = gen.load(std::memory_order_acquire)) == seen) {
++                if (quit.load(std::memory_order_relaxed)) {
++                    return;
++                }
++                _mm_pause();
++                if (++spins == 2048) {
++                    spins = 0;
++                    if (std::chrono::steady_clock::now() - t_idle > std::chrono::nanoseconds(spin_ns)) {
++#ifdef _WIN32
++                        sleepers.fetch_add(1, std::memory_order_seq_cst);
++                        if (gen.load(std::memory_order_seq_cst) == seen) {
++                            WaitOnAddress(&gen, &seen, sizeof(seen), 20);
++                        }
++                        sleepers.fetch_sub(1, std::memory_order_seq_cst);
++#else
++                        std::this_thread::yield();
++#endif
++                    }
++                }
++            }
++            seen = cur;
++            fn(arg, tid, n);
++            done.fetch_add(1, std::memory_order_acq_rel);
++            t_idle = std::chrono::steady_clock::now();
++        }
++    }
++
++    void run(void (*f)(void *, int, int), void * a) {
++        wait();
++        fn  = f;
++        arg = a;
++        done.store(0, std::memory_order_relaxed);
++        gen.fetch_add(1, std::memory_order_seq_cst);
++#ifdef _WIN32
++        if (sleepers.load(std::memory_order_seq_cst) > 0) {
++            WakeByAddressAll(&gen);
++        }
++#endif
++        f(a, 0, n);
++        while (done.load(std::memory_order_acquire) != n - 1) {
++            _mm_pause();
++        }
++    }
++
++    // runs f on the helpers only (tid 1 .. n-1) and returns at once; the caller must wait() before the next job
++    bool async_on = false;
++    bool post(void (*f)(void *, int, int), void * a) {
++        if (n < 2) {
++            return false;
++        }
++        wait();
++        fn  = f;
++        arg = a;
++        done.store(0, std::memory_order_relaxed);
++        async_on = true;
++        gen.fetch_add(1, std::memory_order_seq_cst);
++#ifdef _WIN32
++        if (sleepers.load(std::memory_order_seq_cst) > 0) {
++            WakeByAddressAll(&gen);
++        }
++#endif
++        return true;
++    }
++    bool busy() const {
++        return async_on && done.load(std::memory_order_acquire) != n - 1;
++    }
++    void wait() {
++        if (!async_on) {
++            return;
++        }
++        while (done.load(std::memory_order_acquire) != n - 1) {
++            _mm_pause();
++        }
++        async_on = false;
++    }
++};
++
++struct kt_state {
++    std::mutex mtx;
++    bool tried = false;   // configuration attempted
++    bool ok    = false;   // weights mapped, ready for buffers and the worker
++    bool dry   = false;
++    std::atomic<int> r {0};
++    int      max_T     = 16;
++    uint32_t max_polls = 2000000;
++    int      n_threads = 6;
++    int64_t  spin_us   = 3000;
++    bool     prefetch  = true;
++    std::vector<uint8_t> layer_on;  // empty: all layers
++    std::string path;
++
++    // the Q4 GGUF, mapped read-only
++#ifdef _WIN32
++    HANDLE hfile = INVALID_HANDLE_VALUE;
++    HANDLE hmap  = nullptr;
++#endif
++    const uint8_t * base = nullptr;
++    uint64_t size = 0;
++    std::vector<layer_weights> layers;
++    int64_t n_embd = 0, n_ff = 0, n_expert = 0;
++    get_traits_fn get_traits = nullptr;
++
++    // exchange buffers on the GPU's device
++    vk_device device;
++    vk_buffer req;   // host memory: requests, written by kt_export
++    vk_buffer resp;  // BAR memory: answers, polled by kt_apply
++    vk_buffer stat;  // host memory: per-layer [polls, answered] from kt_apply
++    uint32_t slot_words = 0;
++    uint32_t seq = 0;  // last sequence number recorded (the recording thread only)
++
++    std::thread worker;
++    std::atomic<bool> stop {false};
++    spin_pool pool;
++
++    // CPU-side counters (worker thread)
++    std::atomic<uint64_t> n_req {0}, n_pairs {0}, cpu_ns {0}, cpu_ns_max {0}, n_bad {0}, n_superseded {0};
++    std::atomic<uint64_t> ph_quant {0}, ph_a {0}, ph_b {0}, ph_c {0};  // time per phase, summed over requests
++    // LLAMA_KT_PREDICT
++    int predict_k = 0;
++    const cpu_traits * q8 = nullptr;  // Q8_0 kernels for the router rows
++    size_t pred_row = 0;              // bytes of one router row in Q8_0
++    std::atomic<uint64_t> n_pred {0}, pred_ns {0}, pred_seen {0}, pred_hit {0};
++    std::atomic<uint64_t> pf_done {0}, pf_aborted {0}, pf_ns {0}, gap_n {0}, gap_ns {0};
++    std::atomic<int> prefetch_state {0};  // 0 off, 1 reading, 2 done
++    std::atomic<double> prefetch_gb {0}, prefetch_s {0};
++    bool lock_pages = false;
++    std::atomic<int> locked {0};          // 1: the Q4 experts are locked in RAM
++    // recent samples for percentiles: CPU time per request (0.1 us units), GPU polls per apply
++    static constexpr size_t RING = 65536;
++    std::vector<uint32_t> ring_cpu = std::vector<uint32_t>(RING);
++    std::atomic<uint64_t> ring_cpu_n {0};
++    std::vector<uint32_t> ring_polls = std::vector<uint32_t>(RING);
++    uint64_t ring_polls_n = 0;
++    // GPU-side counters, gathered from the stat buffer by the recording thread
++    uint64_t gpu_applies = 0, gpu_answered = 0, gpu_polls = 0, gpu_polls_max = 0;
++    uint64_t graphs = 0, graphs_active = 0, layers_corrected = 0, layers_skipped = 0;
++    std::vector<int> stat_layers;  // layers applied in the last graph, whose stat words are not read yet
++    bool warned_fused = false, warned_pending = false;
++};
++
++kt_state & S() {
++    static kt_state * s = new kt_state();  // never destroyed: the worker may still be spinning at exit
++    return *s;
++}
++
++std::string env_str(const char * name) {
++#ifdef _WIN32
++    char buf[2048];
++    DWORD n = GetEnvironmentVariableA(name, buf, sizeof(buf));
++    return (n > 0 && n < sizeof(buf)) ? std::string(buf, n) : std::string();
++#else
++    const char * v = getenv(name);
++    return v ? std::string(v) : std::string();
++#endif
++}
++
++int env_int(const char * name, int def) {
++    std::string v = env_str(name);
++    return v.empty() ? def : atoi(v.c_str());
++}
++
++std::vector<uint8_t> parse_layers(const std::string & s) {
++    std::vector<uint8_t> on;
++    size_t i = 0;
++    while (i < s.size()) {
++        size_t j = s.find(',', i);
++        std::string part = s.substr(i, j == std::string::npos ? std::string::npos : j - i);
++        int a = -1, b = -1;
++        if (sscanf(part.c_str(), "%d-%d", &a, &b) == 2 || sscanf(part.c_str(), "%d", &a) == 1) {
++            if (b < 0) {
++                b = a;
++            }
++            if (a >= 0 && b >= a && b < 4096) {
++                if ((int) on.size() <= b) {
++                    on.resize(b + 1, 0);
++                }
++                for (int l = a; l <= b; l++) {
++                    on[l] = 1;
++                }
++            }
++        }
++        if (j == std::string::npos) {
++            break;
++        }
++        i = j + 1;
++    }
++    return on;
++}
++
++// ---- the Q4 experts ----
++
++bool map_file(kt_state & st, const std::string & path) {
++#ifdef _WIN32
++    st.hfile = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
++    if (st.hfile == INVALID_HANDLE_VALUE) {
++        return false;
++    }
++    LARGE_INTEGER sz;
++    if (!GetFileSizeEx(st.hfile, &sz)) {
++        return false;
++    }
++    st.size = (uint64_t) sz.QuadPart;
++    st.hmap = CreateFileMappingA(st.hfile, nullptr, PAGE_READONLY, 0, 0, nullptr);
++    if (!st.hmap) {
++        return false;
++    }
++    st.base = (const uint8_t *) MapViewOfFile(st.hmap, FILE_MAP_READ, 0, 0, 0);
++    return st.base != nullptr;
++#else
++    GGML_UNUSED(st);
++    GGML_UNUSED(path);
++    return false;
++#endif
++}
++
++bool load_weights(kt_state & st) {
++#ifdef _WIN32
++    HMODULE cpu = GetModuleHandleA("ggml-cpu.dll");
++    if (!cpu) {
++        GGML_LOG_ERROR("%s: ggml-cpu.dll is not loaded, so there are no CPU kernels for the correction\n", __func__);
++        return false;
++    }
++    st.get_traits = (get_traits_fn) GetProcAddress(cpu, "ggml_get_type_traits_cpu");
++    auto cpu_init = (cpu_init_fn) GetProcAddress(cpu, "ggml_cpu_init");
++    if (!st.get_traits || !cpu_init) {
++        GGML_LOG_ERROR("%s: ggml-cpu.dll does not export ggml_get_type_traits_cpu / ggml_cpu_init\n", __func__);
++        return false;
++    }
++    cpu_init();
++#endif
++    ggml_context * meta = nullptr;
++    gguf_init_params ip = { /*.no_alloc =*/ true, /*.ctx =*/ &meta };
++    gguf_context * gg = gguf_init_from_file(st.path.c_str(), ip);
++    if (!gg) {
++        GGML_LOG_ERROR("%s: cannot read %s\n", __func__, st.path.c_str());
++        return false;
++    }
++    if (!map_file(st, st.path)) {
++        GGML_LOG_ERROR("%s: cannot map %s\n", __func__, st.path.c_str());
++        gguf_free(gg);
++        ggml_free(meta);
++        return false;
++    }
++    const size_t data_off = gguf_get_data_offset(gg);
++    int n_ok = 0, misses = 0;
++    for (int il = 0; il < 1024 && misses < 16; il++) {
++        layer_weights lw;
++        expert_mat * mats[3] = { &lw.gate, &lw.up, &lw.down };
++        const char * kinds[3] = { "gate", "up", "down" };
++        bool ok = true;
++        for (int m = 0; m < 3 && ok; m++) {
++            char name[128];
++            snprintf(name, sizeof(name), "blk.%d.ffn_%s_exps.weight", il, kinds[m]);
++            const int64_t id = gguf_find_tensor(gg, name);
++            ggml_tensor * t = id >= 0 ? ggml_get_tensor(meta, name) : nullptr;
++            if (!t) {
++                ok = false;
++                break;
++            }
++            expert_mat & em = *mats[m];
++            em.type     = gguf_get_tensor_type(gg, id);
++            em.data     = st.base + data_off + gguf_get_tensor_offset(gg, id);
++            em.cols     = t->ne[0];
++            em.rows     = t->ne[1];
++            em.n_expert = t->ne[2];
++            em.row_bytes    = ggml_row_size(em.type, em.cols);
++            em.expert_bytes = em.row_bytes * em.rows;
++            em.tr = st.get_traits(em.type);
++            if (!em.tr || !em.tr->vec_dot) {
++                GGML_LOG_WARN("%s: no CPU dot kernel for %s (%s)\n", __func__, name, ggml_type_name(em.type));
++                ok = false;
++                break;
++            }
++            em.qtr = st.get_traits(em.tr->vec_dot_type);
++            if (!em.qtr || !em.qtr->from_float) {
++                ok = false;
++                break;
++            }
++            em.q_bytes = ggml_row_size(em.tr->vec_dot_type, em.cols);
++            if ((const uint8_t *) em.row((int) em.n_expert - 1, em.rows - 1) + em.row_bytes > st.base + st.size) {
++                ok = false;
++            }
++        }
++        if (ok) {
++            ok = lw.gate.cols == lw.up.cols && lw.gate.rows == lw.up.rows && lw.down.cols == lw.gate.rows &&
++                 lw.down.rows == lw.gate.cols && lw.gate.n_expert == lw.up.n_expert && lw.down.n_expert == lw.gate.n_expert;
++        }
++        if (ok) {
++            // the router and the norm in front of it, read by LLAMA_KT_PREDICT
++            // (qwen3moe calls the norm in front of the router ffn_norm)
++            const struct { const char * fmt; int64_t ne1; const float ** dst; } extra[3] = {
++                { "blk.%d.ffn_gate_inp.weight", lw.gate.n_expert, &lw.router },
++                { "blk.%d.post_attention_norm.weight", 1, &lw.norm },
++                { "blk.%d.ffn_norm.weight", 1, &lw.norm },
++            };
++            for (const auto & xt : extra) {
++                if (*xt.dst) {
++                    continue;
++                }
++                char name[128];
++                snprintf(name, sizeof(name), xt.fmt, il);
++                const int64_t id = gguf_find_tensor(gg, name);
++                const ggml_tensor * t = id >= 0 ? ggml_get_tensor(meta, name) : nullptr;
++                if (t && gguf_get_tensor_type(gg, id) == GGML_TYPE_F32 && t->ne[0] == lw.gate.cols && t->ne[1] == xt.ne1) {
++                    const uint8_t * p = st.base + data_off + gguf_get_tensor_offset(gg, id);
++                    if (p + ggml_nbytes(t) <= st.base + st.size) {
++                        *xt.dst = (const float *) p;
++                    }
++                }
++            }
++        }
++        if ((int) st.layers.size() <= il) {
++            st.layers.resize(il + 1);
++        }
++        if (ok) {
++            lw.ok = true;
++            st.n_embd   = lw.gate.cols;
++            st.n_ff     = lw.gate.rows;
++            st.n_expert = lw.gate.n_expert;
++            st.layers[il] = lw;
++            n_ok++;
++            misses = 0;
++        } else {
++            misses++;
++        }
++    }
++    while (!st.layers.empty() && !st.layers.back().ok) {
++        st.layers.pop_back();
++    }
++    gguf_free(gg);
++    ggml_free(meta);
++    if (n_ok == 0) {
++        GGML_LOG_ERROR("%s: no usable routed-expert tensors in %s\n", __func__, st.path.c_str());
++        return false;
++    }
++    const layer_weights & l0 = st.layers.back();
++    GGML_LOG_INFO("ggml_vulkan: expert correction: %d layers of %lld x %lld x %lld experts from %s (%s / %s / %s), r = %d, %d CPU threads%s\n",
++                  n_ok, (long long) st.n_embd, (long long) st.n_ff, (long long) st.n_expert, st.path.c_str(),
++                  ggml_type_name(l0.gate.type), ggml_type_name(l0.up.type), ggml_type_name(l0.down.type),
++                  st.r.load(), st.n_threads, st.dry ? ", dry run (no corrections)" : "");
++    return true;
++}
++
++bool corrected(const kt_state & st, int il) {
++    return il >= 0 && il < (int) st.layers.size() && st.layers[il].ok &&
++           (st.layer_on.empty() || (il < (int) st.layer_on.size() && st.layer_on[il]));
++}
++
++// LLAMA_KT_PREDICT: layer il's router applied to layer il-1's expert input ranks il's experts nearly as the real
++// router will (87% of the top-3 among the 4 best, measured on the reference capture). Both inputs are rms-normed
++// residuals times their layer's norm weights, so the rows are rescaled by norm_il / norm_{il-1} and stored in Q8_0.
++void build_predictors(kt_state & st) {
++    st.q8 = st.get_traits(GGML_TYPE_Q8_0);
++    if (!st.q8 || !st.q8->from_float || !st.q8->vec_dot || st.q8->vec_dot_type != GGML_TYPE_Q8_0 || st.n_embd % 32 != 0) {
++        GGML_LOG_WARN("ggml_vulkan: expert correction: no Q8_0 kernels for the routers; LLAMA_KT_PREDICT is off\n");
++        st.predict_k = 0;
++        return;
++    }
++    const int64_t ne = st.n_embd, nx = st.n_expert;
++    st.pred_row = ggml_row_size(GGML_TYPE_Q8_0, ne);
++    std::vector<float> row(ne), scale(ne);
++    int n = 0, n_scaled = 0;
++    for (int il = 1; il < (int) st.layers.size(); il++) {
++        layer_weights & L = st.layers[il];
++        const layer_weights & P = st.layers[il - 1];
++        if (!corrected(st, il) || !corrected(st, il - 1) || !L.router) {
++            continue;
++        }
++        bool use_norm = L.norm && P.norm;
++        for (int64_t i = 0; i < ne && use_norm; i++) {
++            use_norm = std::fabs(P.norm[i]) > 1e-6f;
++        }
++        for (int64_t i = 0; i < ne; i++) {
++            scale[i] = use_norm ? L.norm[i] / P.norm[i] : 1.0f;
++        }
++        L.pred.resize(st.pred_row * nx);
++        for (int64_t e = 0; e < nx; e++) {
++            for (int64_t i = 0; i < ne; i++) {
++                row[i] = L.router[e * ne + i] * scale[i];
++            }
++            st.q8->from_float(row.data(), L.pred.data() + st.pred_row * e, ne);
++        }
++        n++;
++        n_scaled += use_norm ? 1 : 0;
++    }
++    GGML_LOG_INFO("ggml_vulkan: expert correction: prefetching the %d experts predicted for %d layers (%d with norm rescaling)\n",
++                  st.predict_k, n, n_scaled);
++}
++
++void prefetch_weights(kt_state * st) {
++#ifdef _WIN32
++    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
++    const auto t0 = std::chrono::steady_clock::now();
++    std::vector<WIN32_MEMORY_RANGE_ENTRY> ranges;
++    uint64_t bytes = 0;
++    for (size_t il = 0; il < st->layers.size(); il++) {
++        if (!st->layers[il].ok || (!st->layer_on.empty() && (il >= st->layer_on.size() || !st->layer_on[il]))) {
++            continue;
++        }
++        for (const expert_mat * m : { &st->layers[il].gate, &st->layers[il].up, &st->layers[il].down }) {
++            ranges.push_back({ (PVOID) m->data, (SIZE_T) (m->expert_bytes * m->n_expert) });
++            bytes += m->expert_bytes * m->n_expert;
++        }
++    }
++    PrefetchVirtualMemory(GetCurrentProcess(), ranges.size(), ranges.data(), 0);
++    // touch every page so the mapping is resident before the first token
++    volatile uint8_t sink = 0;
++    for (const auto & r : ranges) {
++        for (size_t off = 0; off < r.NumberOfBytes; off += 4096) {
++            sink += ((const uint8_t *) r.VirtualAddress)[off];
++        }
++    }
++    GGML_UNUSED(sink);
++    if (st->lock_pages) {
++        // keep them out of working-set trimming: raise the minimum working set, then lock the ranges
++        SIZE_T wmin = 0, wmax = 0;
++        DWORD flags = 0;
++        GetProcessWorkingSetSizeEx(GetCurrentProcess(), &wmin, &wmax, &flags);
++        const SIZE_T extra = (SIZE_T) bytes + ((SIZE_T) 256 << 20);
++        bool ok = SetProcessWorkingSetSizeEx(GetCurrentProcess(), wmin + extra, std::max(wmax, wmin + extra) + ((SIZE_T) 512 << 20),
++                                             QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE) != 0;
++        size_t n_locked = 0;
++        for (const auto & r : ranges) {
++            if (ok && VirtualLock(r.VirtualAddress, r.NumberOfBytes)) {
++                n_locked++;
++            } else {
++                ok = false;
++            }
++        }
++        st->locked = ok ? 1 : 0;
++        GGML_LOG_INFO("ggml_vulkan: expert correction: %s %zu of %zu expert tensors in RAM (error %lu)\n",
++                      ok ? "locked" : "could not lock all;", n_locked, ranges.size(), ok ? 0ul : (unsigned long) GetLastError());
++    }
++    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
++    GGML_LOG_INFO("ggml_vulkan: expert correction: %.2f GB of Q4 experts resident after %.1f s\n", bytes / 1e9, s);
++    st->prefetch_gb = bytes / 1e9;
++    st->prefetch_s = s;
++#else
++    GGML_UNUSED(st);
++#endif
++    st->prefetch_state = 2;
++}
++
++// ---- the CPU work of one request ----
++
++struct job_ctx {
++    const layer_weights * lw;
++    const work_pair * pairs;
++    int np, T;
++    int64_t n_embd, n_ff;
++    const uint8_t * qx_gate;  // per token
++    const uint8_t * qx_up;
++    size_t qg_stride, qu_stride;
++    float * gu;               // per pair: gate[n_ff], up[n_ff]; with g_fuse the gate half ends up holding the activation
++    uint8_t * qa;             // per pair (and per thread with g_fuse): activation in the down projection's type
++    size_t qa_stride, qa_thread;
++    float * act;              // per thread scratch: n_ff
++    float * acc;              // per thread scratch: T x (n_embd / n + 32)
++    size_t acc_stride;
++    uint8_t * y;              // the answer y [T][n_embd] floats: the BAR slot, or plain memory when benchmarking
++};
++
++int64_t split(int64_t n, int tid, int nt, int64_t align) {
++    if (tid >= nt) {
++        return n;
++    }
++    return ((n * tid / nt) / align) * align;
++}
++
++inline float silu_mul(float g, float u) {
++    return g / (1.0f + expf(-g)) * u;
++}
++
++void phase_gate_up(void * a, int tid, int nt) {
++    job_ctx & j = *(job_ctx *) a;
++    const int64_t r0 = split(j.n_ff, tid, nt, 1), r1 = split(j.n_ff, tid + 1, nt, 1);
++    const expert_mat & G = j.lw->gate;
++    const expert_mat & U = j.lw->up;
++    for (int p = 0; p < j.np; p++) {
++        const work_pair & P = j.pairs[p];
++        float * g = j.gu + (size_t) p * 2 * j.n_ff;
++        float * u = g + j.n_ff;
++        const uint8_t * qg = j.qx_gate + (size_t) P.t * j.qg_stride;
++        const uint8_t * qu = j.qx_up + (size_t) P.t * j.qu_stride;
++        for (int64_t r = r0; r < r1; r++) {
++            const uint8_t * gr = G.row(P.e, r);
++            const uint8_t * ur = U.row(P.e, r);
++            prefetch_row(gr, G.row_bytes);
++            prefetch_row(ur, U.row_bytes);
++            G.tr->vec_dot((int) G.cols, &g[r], 0, gr, 0, qg, 0, 1);
++            U.tr->vec_dot((int) U.cols, &u[r], 0, ur, 0, qu, 0, 1);
++            if (g_fuse) {
++                g[r] = silu_mul(g[r], u[r]);
++            }
++        }
++    }
++}
++
++void phase_act(void * a, int tid, int nt) {
++    job_ctx & j = *(job_ctx *) a;
++    float * act = j.act + (size_t) tid * j.n_ff;
++    const expert_mat & D = j.lw->down;
++    for (int p = tid; p < j.np; p += nt) {
++        const float * g = j.gu + (size_t) p * 2 * j.n_ff;
++        const float * u = g + j.n_ff;
++        for (int64_t i = 0; i < j.n_ff; i++) {
++            act[i] = silu_mul(g[i], u[i]);
++        }
++        D.qtr->from_float(act, j.qa + (size_t) p * j.qa_stride, j.n_ff);
++    }
++}
++
++void phase_down(void * a, int tid, int nt) {
++    job_ctx & j = *(job_ctx *) a;
++    const int64_t e0 = split(j.n_embd, tid, nt, 16), e1 = split(j.n_embd, tid + 1, nt, 16);
++    const int64_t ne = e1 - e0;
++    if (ne <= 0) {
++        return;
++    }
++    const expert_mat & D = j.lw->down;
++    uint8_t * qa = j.qa;
++    if (g_fuse) {
++        // every thread quantizes each activation for itself: a few hundred ns, cheaper than another fork-join
++        qa = j.qa + (size_t) tid * j.qa_thread;
++        for (int p = 0; p < j.np; p++) {
++            D.qtr->from_float(j.gu + (size_t) p * 2 * j.n_ff, qa + (size_t) p * j.qa_stride, j.n_ff);
++        }
++    }
++    float * acc = j.acc + (size_t) tid * j.acc_stride;
++    memset(acc, 0, sizeof(float) * (size_t) j.T * ne);
++    const bool fast = g_fast_down && D.type == GGML_TYPE_Q5_K && D.tr->vec_dot_type == GGML_TYPE_Q8_K &&
++                      D.cols % 256 == 0 && D.cols <= 16 * 256;
++    for (int p = 0; p < j.np; p++) {
++        const work_pair & P = j.pairs[p];
++        const uint8_t * q = qa + (size_t) p * j.qa_stride;
++        float * at = acc + (size_t) P.t * ne;
++        if (fast) {
++            ggml_vk_kt_dot_q5_K_rows(D.row(P.e, e0), D.row_bytes, (int) ne, (int) (D.cols / 256), q, P.g, at, (int) g_pf);
++            continue;
++        }
++        for (int64_t e = e0; e < e1; e++) {
++            const uint8_t * dr = D.row(P.e, e);
++            prefetch_row(dr, D.row_bytes);
++            float d;
++            D.tr->vec_dot((int) D.cols, &d, 0, dr, 0, q, 0, 1);
++            at[e - e0] += P.g * d;
++        }
++    }
++    for (int t = 0; t < j.T; t++) {
++        memcpy(j.y + ((size_t) t * j.n_embd + e0) * sizeof(float), acc + (size_t) t * ne, sizeof(float) * ne);
++    }
++    _mm_sfence();
++}
++
++// ---- LLAMA_KT_PREDICT: guess the next layer's experts and pull them into the caches ----
++
++struct predict_job {
++    const uint8_t * w;      // router rows, Q8_0
++    size_t rb;
++    const uint8_t * qx;     // the expert input, Q8_0
++    int64_t ne;
++    int64_t nx;
++    float * logits;
++    const cpu_traits * tr;
++};
++
++void phase_predict(void * a, int tid, int nt) {
++    predict_job & j = *(predict_job *) a;
++    const int64_t e0 = split(j.nx, tid, nt, 1), e1 = split(j.nx, tid + 1, nt, 1);
++    for (int64_t e = e0; e < e1; e++) {
++        j.tr->vec_dot((int) j.ne, &j.logits[e], 0, j.w + j.rb * e, 0, j.qx, 0, 1);
++    }
++}
++
++// byte ranges to bring into the caches, highest-ranked expert first; split by cache lines
++struct prefetch_job {
++    static constexpr int max_ranges = 3 * 32;
++    const uint8_t * p[max_ranges];
++    size_t lines[max_ranges];
++    int n = 0;
++    size_t total = 0;
++    std::atomic<bool> abort {false};
++
++    void clear() { n = 0; total = 0; }
++    void add(const uint8_t * ptr, size_t bytes) {
++        if (n < max_ranges) {
++            p[n] = (const uint8_t *) ((uintptr_t) ptr & ~(uintptr_t) 63);
++            lines[n] = (bytes + 127) / 64;
++            total += lines[n];
++            n++;
++        }
++    }
++    // calls f(line address) for lines [g0, g1) of the concatenated ranges; stops early when f returns false
++    template <typename F> void each(size_t g0, size_t g1, F && f) const {
++        size_t base = 0;
++        for (int i = 0; i < n; i++) {
++            const size_t b = base, e = base + lines[i];
++            base = e;
++            if (e <= g0) {
++                continue;
++            }
++            if (b >= g1) {
++                break;
++            }
++            const char * q = (const char *) p[i];
++            for (size_t g = std::max(b, g0), f1 = std::min(e, g1); g < f1; g++) {
++                if (!f(q + (g - b) * 64, g)) {
++                    return;
++                }
++            }
++        }
++    }
++};
++
++// helpers only (posted with spin_pool::post): software prefetches into L2 and the inclusive L3
++void phase_prefetch(void * a, int tid, int nt) {
++    prefetch_job & j = *(prefetch_job *) a;
++    if (tid == 0 || nt < 2) {
++        return;
++    }
++    const size_t h = (size_t) tid - 1, nh = (size_t) nt - 1;
++    j.each(j.total * h / nh, j.total * (h + 1) / nh, [&](const char * q, size_t g) {
++        _mm_prefetch(q, _MM_HINT_T1);
++        return (g & 63) != 63 || !j.abort.load(std::memory_order_relaxed);
++    });
++}
++
++// every thread loads its share, so the lines are surely cached when it returns (CPU benchmark: a perfect predictor)
++void phase_touch(void * a, int tid, int nt) {
++    prefetch_job & j = *(prefetch_job *) a;
++    uint64_t sum = 0;
++    j.each(j.total * tid / nt, j.total * (tid + 1) / nt, [&](const char * q, size_t) {
++        sum += *(const volatile uint64_t *) q;
++        return true;
++    });
++    if (sum == 0x5eed) {
++        j.abort.store(false, std::memory_order_relaxed);  // keeps the loads
++    }
++}
++
++struct phase_times {
++    uint64_t quant = 0, a = 0, b = 0, c = 0;
++};
++
++uint64_t ns_between(std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
++    return (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(b - a).count();
++}
++
++// The CPU side of one request, shared by the GPU worker and the CPU-only benchmark: picks the top-r gates of each
++// token, computes those experts at Q4 on the pool and writes the gated sum y. Returns the number of experts computed.
++struct kt_compute {
++    spin_pool * pool = nullptr;
++    int max_T = 1, nt = 1;
++    static constexpr int max_used = 32;
++    int64_t n_embd = 0, n_ff = 0;
++    size_t q_row = 0, qa_row = 0, acc_stride = 0, max_pairs = 0;
++    std::vector<uint8_t> qx_gate, qx_up, qa;
++    std::vector<float> gu, act, acc;
++    std::vector<work_pair> pairs;
++
++    void init(spin_pool * p, int max_T_, int64_t n_embd_, int64_t n_ff_) {
++        pool = p;
++        max_T = max_T_;
++        nt = p->n;
++        n_embd = n_embd_;
++        n_ff = n_ff_;
++        max_pairs = (size_t) max_T * max_used;
++        // activation buffers, sized for the widest activation type (f32 at most 4 bytes per value)
++        q_row = (size_t) n_embd * 4 + 1024;
++        qa_row = (size_t) n_ff * 4 + 1024;
++        qx_gate.resize((size_t) max_T * q_row);
++        qx_up.resize((size_t) max_T * q_row);
++        gu.resize(max_pairs * 2 * n_ff);
++        qa.resize((size_t) nt * max_pairs * qa_row);
++        act.resize((size_t) nt * n_ff);
++        acc_stride = (size_t) max_T * (n_embd / nt + 64);
++        acc.resize((size_t) nt * acc_stride);
++    }
++
++    int run(const layer_weights * lw, int T, int nu, const int32_t * ids, const float * gates, const float * x,
++            int r, uint32_t * masks, uint8_t * y, phase_times * tm) {
++        pairs.clear();
++        for (int t = 0; t < T; t++) {
++            uint32_t m = 0;
++            for (int c = 0; c < r; c++) {
++                int best = -1;
++                for (int k = 0; k < nu; k++) {
++                    if (!(m & (1u << k)) && (best < 0 || gates[t * nu + k] > gates[t * nu + best])) {
++                        best = k;
++                    }
++                }
++                // past the first g_r_min experts, a light expert (normalized gate below g_gate_min) stays coarse
++                if (c >= g_r_min && gates[t * nu + best] < g_gate_min) {
++                    break;
++                }
++                const int e = ids[t * nu + best];
++                if (e < 0 || e >= lw->gate.n_expert) {
++                    continue;
++                }
++                m |= 1u << best;
++                pairs.push_back({ t, best, e, gates[t * nu + best] });
++            }
++            masks[t] = m;
++        }
++        if (pairs.empty()) {
++            return 0;
++        }
++        const auto t0 = std::chrono::steady_clock::now();
++        // gate and up usually share an activation type (Q8_K for K-quants): quantize x once for both
++        const bool same = lw->gate.tr->vec_dot_type == lw->up.tr->vec_dot_type;
++        for (int t = 0; t < T; t++) {
++            if (masks[t]) {
++                lw->gate.qtr->from_float(x + (size_t) t * n_embd, qx_gate.data() + (size_t) t * q_row, n_embd);
++                if (!same) {
++                    lw->up.qtr->from_float(x + (size_t) t * n_embd, qx_up.data() + (size_t) t * q_row, n_embd);
++                }
++            }
++        }
++        job_ctx j {};
++        j.lw = lw;
++        j.pairs = pairs.data();
++        j.np = (int) pairs.size();
++        j.T = T;
++        j.n_embd = n_embd;
++        j.n_ff = n_ff;
++        j.qx_gate = qx_gate.data();
++        j.qx_up = same ? qx_gate.data() : qx_up.data();
++        j.qg_stride = q_row;
++        j.qu_stride = q_row;
++        j.gu = gu.data();
++        j.qa = qa.data();
++        j.qa_stride = qa_row;
++        j.qa_thread = max_pairs * qa_row;
++        j.act = act.data();
++        j.acc = acc.data();
++        j.acc_stride = acc_stride;
++        j.y = y;
++        const auto t1 = std::chrono::steady_clock::now();
++        pool->run(phase_gate_up, &j);
++        const auto t2 = std::chrono::steady_clock::now();
++        if (!g_fuse) {
++            pool->run(phase_act, &j);
++        }
++        const auto t3 = std::chrono::steady_clock::now();
++        pool->run(phase_down, &j);
++        const auto t4 = std::chrono::steady_clock::now();
++        if (tm) {
++            tm->quant += ns_between(t0, t1);
++            tm->a += ns_between(t1, t2);
++            tm->b += ns_between(t2, t3);
++            tm->c += ns_between(t3, t4);
++        }
++        return (int) pairs.size();
++    }
++};
++
++void worker_main(kt_state * st) {
++#ifdef _WIN32
++    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
++#endif
++    kt_state & S = *st;
++    pin_thread(0);
++    S.pool.start(S.n_threads, S.spin_us);
++
++    const uint32_t SW = S.slot_words;
++    const volatile uint32_t * req = (const volatile uint32_t *) S.req->ptr;
++    uint8_t * resp = (uint8_t *) S.resp->ptr;
++
++    const int max_T = S.max_T, max_used = kt_compute::max_used;
++    const int64_t n_embd = S.n_embd;
++    std::vector<float> x((size_t) max_T * n_embd), gates((size_t) max_T * max_used);
++    std::vector<int32_t> ids((size_t) max_T * max_used);
++    std::vector<uint32_t> masks(max_T);
++    kt_compute C;
++    C.init(&S.pool, max_T, n_embd, S.n_ff);
++
++    // LLAMA_KT_PREDICT
++    const size_t nxs = (size_t) std::max<int64_t>(1, S.n_expert);
++    prefetch_job pf;
++    std::vector<float> logits(nxs);
++    std::vector<int> rank(nxs);
++    std::vector<uint8_t> pred_set(nxs), qxp(S.pred_row + 64);
++    int pred_layer = -1, prev_il = -1;
++    bool pf_live = false;
++    auto pf_t0 = std::chrono::steady_clock::now(), t_ans = pf_t0;
++
++    uint32_t last = 0;
++    auto t_idle = std::chrono::steady_clock::now();
++    int spins = 0;
++    while (!S.stop.load(std::memory_order_relaxed)) {
++        // the newest published request: trailer 63 of either slot
++        const uint32_t s0 = req[63], s1 = req[SW + 63];
++        uint32_t s = 0;
++        if ((s0 & 1) == 0 && s0 > last) {
++            s = s0;
++        }
++        if ((s1 & 1) == 1 && s1 > last && s1 > s) {
++            s = s1;
++        }
++        if (pf_live && (s != 0 || !S.pool.busy())) {
++            // a request stops the prefetch where it is: the GPU is waiting from now on
++            const bool cut = s != 0 && S.pool.busy();
++            pf.abort.store(cut, std::memory_order_relaxed);
++            S.pool.wait();
++            pf.abort.store(false, std::memory_order_relaxed);
++            pf_live = false;
++            (cut ? S.pf_aborted : S.pf_done).fetch_add(1, std::memory_order_relaxed);
++            S.pf_ns.fetch_add(ns_between(pf_t0, std::chrono::steady_clock::now()), std::memory_order_relaxed);
++        }
++        if (s == 0) {
++            _mm_pause();
++            if (++spins == 4096) {
++                spins = 0;
++                const auto idle = std::chrono::steady_clock::now() - t_idle;
++                if (idle > std::chrono::milliseconds(200)) {
++                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
++                } else if (idle > std::chrono::microseconds(S.spin_us)) {
++                    std::this_thread::yield();
++                }
++            }
++            continue;
++        }
++        const volatile uint32_t * q = req + (size_t) (s & 1) * SW;
++        bool full = true;
++        for (int i = 0; i < 64; i++) {
++            if (q[i] != s) {
++                full = false;
++                break;
++            }
++        }
++        if (!full) {
++            _mm_pause();
++            continue;  // the rest of the payload is still on its way
++        }
++        const auto t0 = std::chrono::steady_clock::now();
++        const int T = (int) q[64], il = (int) q[65], nu = (int) q[66], ne = (int) q[67];
++        uint8_t * slot = resp + (size_t) (s & 1) * SW * 4;
++        volatile uint32_t * rs = (volatile uint32_t *) slot;
++        const layer_weights * lw = (il >= 0 && il < (int) S.layers.size() && S.layers[il].ok) ? &S.layers[il] : nullptr;
++        if (T < 1 || T > max_T || nu < 1 || nu > max_used || ne != n_embd || !lw) {
++            S.n_bad.fetch_add(1, std::memory_order_relaxed);
++            for (int t = 0; t < std::min(std::max(T, 0), max_T); t++) {
++                rs[16 + t] = 0;
++            }
++            _mm_sfence();
++            rs[0] = s;
++            _mm_sfence();
++            last = s;
++            continue;
++        }
++        const uint32_t * pay = (const uint32_t *) (q + 128);
++        memcpy(ids.data(), pay, sizeof(int32_t) * T * nu);
++        memcpy(gates.data(), pay + T * nu, sizeof(float) * T * nu);
++        memcpy(x.data(), pay + 2 * T * nu, sizeof(float) * T * n_embd);
++        if (q[63] != s || q[0] != s) {
++            S.n_superseded.fetch_add(1, std::memory_order_relaxed);
++            continue;  // overwritten by a newer request while copying
++        }
++
++        // the top-r gates of each token, computed at Q4 straight into the BAR slot
++        const int r = S.dry ? 0 : std::min(S.r.load(std::memory_order_relaxed), nu);
++        phase_times tm;
++        const int np = C.run(lw, T, nu, ids.data(), gates.data(), x.data(), r, masks.data(), slot + 64 * 4, &tm);
++        for (int t = 0; t < T; t++) {
++            rs[16 + t] = masks[t];
++        }
++        _mm_sfence();
++        rs[0] = s;
++        _mm_sfence();
++        last = s;
++
++        // the CPU's idle time between consecutive layers of one token, which a prefetch has to fit in
++        if (T == 1 && il == prev_il + 1) {
++            S.gap_n.fetch_add(1, std::memory_order_relaxed);
++            S.gap_ns.fetch_add(ns_between(t_ans, t0), std::memory_order_relaxed);
++        }
++        if (T == 1 && il == pred_layer) {
++            for (int p = 0; p < np; p++) {
++                S.pred_seen.fetch_add(1, std::memory_order_relaxed);
++                S.pred_hit.fetch_add(pred_set[C.pairs[p].e], std::memory_order_relaxed);
++            }
++        }
++        pred_layer = -1;
++        prev_il = T == 1 ? il : -1;
++
++        const uint64_t ns = (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
++        S.n_req.fetch_add(1, std::memory_order_relaxed);
++        S.n_pairs.fetch_add((uint64_t) np, std::memory_order_relaxed);
++        S.cpu_ns.fetch_add(ns, std::memory_order_relaxed);
++        S.ph_quant.fetch_add(tm.quant, std::memory_order_relaxed);
++        S.ph_a.fetch_add(tm.a, std::memory_order_relaxed);
++        S.ph_b.fetch_add(tm.b, std::memory_order_relaxed);
++        S.ph_c.fetch_add(tm.c, std::memory_order_relaxed);
++        if (ns > S.cpu_ns_max.load(std::memory_order_relaxed)) {
++            S.cpu_ns_max.store(ns, std::memory_order_relaxed);
++        }
++        const uint64_t ri = S.ring_cpu_n.load(std::memory_order_relaxed);
++        S.ring_cpu[ri % kt_state::RING] = (uint32_t) std::min<uint64_t>(ns / 100, UINT32_MAX);
++        S.ring_cpu_n.store(ri + 1, std::memory_order_release);
++        t_ans = std::chrono::steady_clock::now();
++
++        // guess the next layer's experts and start pulling them into the caches; the next request cuts this short
++        const int nl = il + 1;
++        if (S.predict_k > 0 && T == 1 && r > 0 && nl < (int) S.layers.size() && !S.layers[nl].pred.empty()) {
++            const layer_weights & NL = S.layers[nl];
++            S.q8->from_float(x.data(), qxp.data(), n_embd);
++            predict_job pj { NL.pred.data(), S.pred_row, qxp.data(), n_embd, S.n_expert, logits.data(), S.q8 };
++            S.pool.run(phase_predict, &pj);
++            const int k = (int) std::min<int64_t>(S.predict_k, S.n_expert);
++            for (size_t e = 0; e < nxs; e++) {
++                rank[e] = (int) e;
++                pred_set[e] = 0;
++            }
++            std::partial_sort(rank.begin(), rank.begin() + k, rank.end(), [&](int a, int b) { return logits[a] > logits[b]; });
++            // gate and up of every predicted expert first, best first, as the request reads them
++            pf.clear();
++            for (int i = 0; i < k; i++) {
++                const int e = rank[i];
++                pred_set[e] = 1;
++                pf.add(NL.gate.row(e, 0), NL.gate.expert_bytes);
++                pf.add(NL.up.row(e, 0), NL.up.expert_bytes);
++            }
++            for (int i = 0; i < k; i++) {
++                pf.add(NL.down.row(rank[i], 0), NL.down.expert_bytes);
++            }
++            pred_layer = nl;
++            const auto tq = std::chrono::steady_clock::now();
++            S.n_pred.fetch_add(1, std::memory_order_relaxed);
++            S.pred_ns.fetch_add(ns_between(t_ans, tq), std::memory_order_relaxed);
++            if (S.pool.post(phase_prefetch, &pf)) {
++                pf_live = true;
++                pf_t0 = tq;
++            }
++        }
++        t_idle = std::chrono::steady_clock::now();
++        spins = 0;
++    }
++}
++
++void print_stats() {
++    kt_state & st = S();
++    if (st.n_req.load() == 0 && st.gpu_applies == 0) {
++        return;
++    }
++    const double nreq = (double) std::max<uint64_t>(1, st.n_req.load());
++    fprintf(stderr,
++            "ggml_vulkan: expert correction: %llu graphs (%llu corrected), %llu layer passes corrected, %llu skipped; "
++            "CPU %llu requests, %llu experts, %.1f us mean, %.1f us max; GPU %llu applies, %llu answered, %llu timed out, "
++            "%.0f polls mean, %llu max; %llu bad, %llu superseded; Q4 experts %.1f GB in RAM%s; "
++            "phases %.1f / %.1f / %.1f / %.1f us (quantize / gate+up / activation / down), %d threads, prefetch %lld, fuse %d, fast down %d\n",
++            (unsigned long long) st.graphs, (unsigned long long) st.graphs_active, (unsigned long long) st.layers_corrected,
++            (unsigned long long) st.layers_skipped, (unsigned long long) st.n_req.load(), (unsigned long long) st.n_pairs.load(),
++            st.cpu_ns.load() / nreq / 1e3, st.cpu_ns_max.load() / 1e3, (unsigned long long) st.gpu_applies,
++            (unsigned long long) st.gpu_answered, (unsigned long long) (st.gpu_applies - st.gpu_answered),
++            st.gpu_applies ? (double) st.gpu_polls / st.gpu_applies : 0.0, (unsigned long long) st.gpu_polls_max,
++            (unsigned long long) st.n_bad.load(), (unsigned long long) st.n_superseded.load(),
++            st.prefetch_gb.load(), st.locked.load() ? ", locked" : (st.lock_pages ? ", lock failed" : ""),
++            st.ph_quant.load() / nreq / 1e3, st.ph_a.load() / nreq / 1e3, st.ph_b.load() / nreq / 1e3, st.ph_c.load() / nreq / 1e3,
++            st.n_threads, (long long) g_pf, g_fuse, g_fast_down);
++    const double ngap = (double) std::max<uint64_t>(1, st.gap_n.load()), npred = (double) std::max<uint64_t>(1, st.n_pred.load());
++    const double npf = (double) std::max<uint64_t>(1, st.pf_done.load() + st.pf_aborted.load());
++    fprintf(stderr,
++            "ggml_vulkan: expert correction: idle between layers %.1f us mean (%llu gaps); predict %d: %llu predictions, %.1f us each, "
++            "%.1f%% of %llu corrected experts predicted; prefetches %llu finished, %llu cut short, %.1f us mean\n",
++            st.gap_ns.load() / ngap / 1e3, (unsigned long long) st.gap_n.load(), st.predict_k, (unsigned long long) st.n_pred.load(),
++            st.pred_ns.load() / npred / 1e3, 100.0 * st.pred_hit.load() / std::max<uint64_t>(1, st.pred_seen.load()),
++            (unsigned long long) st.pred_seen.load(), (unsigned long long) st.pf_done.load(), (unsigned long long) st.pf_aborted.load(),
++            st.pf_ns.load() / npf / 1e3);
++}
++
++bool configure_locked(kt_state & st, const std::string & path, int r, int n_threads) {
++    st.tried = true;
++    st.path = path;
++    st.r = r;
++    st.n_threads = std::max(1, n_threads);
++    st.max_T = std::max(1, std::min(48, env_int("LLAMA_KT_MAX_T", 16)));  // masks live in words [16, 64) of an answer
++    // ~0.16 us per poll on the B580: 150000 is ~25 ms, so even a submission full of timeouts stays far from the 2 s TDR
++    st.max_polls = (uint32_t) std::max(1000, env_int("LLAMA_KT_POLLS", 150000));
++    st.dry = env_int("LLAMA_KT_DRY", 0) != 0;
++    st.prefetch = env_int("LLAMA_KT_PREFETCH", 1) != 0;
++    st.spin_us = std::max(0, env_int("LLAMA_KT_SPIN_US", 3000));
++    st.lock_pages = env_int("LLAMA_KT_LOCK", 0) != 0;
++    // defaults from the CPU benchmark on an 8-core i7-10700K: one pinned thread per core and a 1 KB prefetch run
++    // r = 3 in 154 us against 198 us for 6 free threads; more threads than cores only add contention
++    g_affinity = env_int("LLAMA_KT_AFFINITY", 1);
++    g_pf = std::max(0, env_int("LLAMA_KT_PF", 1024));
++    g_fuse = env_int("LLAMA_KT_FUSE", 0);
++    g_fast_down = env_int("LLAMA_KT_FAST_DOWN", 1) != 0 && cpu_has_avx2_fma_f16c();
++    g_r_min = std::max(0, env_int("LLAMA_KT_R_MIN", 32));
++    {
++        const char * gm = getenv("LLAMA_KT_GATE_MIN");
++        g_gate_min = gm ? (float) atof(gm) : 0.0f;
++    }
++    st.layer_on = parse_layers(env_str("LLAMA_KT_LAYERS"));
++    st.predict_k = std::max(0, std::min(32, env_int("LLAMA_KT_PREDICT", 3)));
++    if (!load_weights(st)) {
++        return false;
++    }
++    if (st.predict_k > 0) {
++        build_predictors(st);
++    }
++    st.ok = true;
++    static bool registered = false;
++    if (!registered) {
++        registered = true;
++        atexit(print_stats);
++    }
++    if (st.prefetch) {
++        st.prefetch_state = 1;
++        if (env_int("LLAMA_KT_PREFETCH", 1) == 2) {
++            prefetch_weights(&st);  // blocking: the first graph waits, so benchmarks never time page faults
++        } else {
++            std::thread(prefetch_weights, &st).detach();
++        }
++    }
++    return true;
++}
++
++void init_from_env() {
++    kt_state & st = S();
++    std::lock_guard<std::mutex> lock(st.mtx);
++    if (st.tried) {
++        return;
++    }
++    st.tried = true;
++    const std::string path = env_str("LLAMA_KT_Q4");
++    if (path.empty()) {
++        return;
++    }
++    configure_locked(st, path, env_int("LLAMA_KT_R", 2), env_int("LLAMA_KT_THREADS", 8));
++}
++
++bool ensure_buffers(kt_state & st, vk_device & dev) {
++    if (st.device) {
++        return st.device == dev && st.resp;
++    }
++    st.device = dev;
++    st.slot_words = (uint32_t) GGML_PAD(128 + 2 * st.max_T * 32 + st.max_T * st.n_embd, 4096);
++    const size_t bytes = (size_t) 2 * st.slot_words * 4;
++    try {
++        st.req = ggml_vk_create_buffer_check(dev, bytes,
++                vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
++                vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
++        st.resp = ggml_vk_create_buffer_check(dev, bytes,
++                vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
++                vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
++        st.stat = ggml_vk_create_buffer_check(dev, 2 * 4096 * 4,
++                vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
++                vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
++    } catch (const std::exception & e) {
++        GGML_LOG_ERROR("ggml_vulkan: expert correction: cannot allocate its exchange buffers: %s\n", e.what());
++        st.resp = nullptr;
++        return false;
++    }
++    if (!st.req->ptr || !st.resp->ptr || !st.stat->ptr ||
++        !(st.resp->memory_property_flags & vk::MemoryPropertyFlagBits::eDeviceLocal)) {
++        GGML_LOG_ERROR("ggml_vulkan: expert correction needs device-local host-visible memory (resizable BAR); turned off\n");
++        st.resp = nullptr;
++        return false;
++    }
++    memset(st.req->ptr, 0, bytes);
++    memset(st.resp->ptr, 0, bytes);
++    memset(st.stat->ptr, 0, 2 * 4096 * 4);
++    _mm_sfence();
++    st.worker = std::thread(worker_main, &st);
++    return true;
++}
++
++// tensor name "<prefix>-<il>" exactly; returns il or -1
++int name_layer(const char * name, const char * prefix) {
++    const size_t n = strlen(prefix);
++    if (strncmp(name, prefix, n) != 0 || name[n] != '-') {
++        return -1;
++    }
++    const char * p = name + n + 1;
++    if (*p < '0' || *p > '9') {
++        return -1;
++    }
++    int il = 0;
++    while (*p >= '0' && *p <= '9') {
++        il = il * 10 + (*p - '0');
++        p++;
++    }
++    return *p == '\0' ? il : -1;
++}
++
++const ggml_tensor * base_of(const ggml_tensor * t) {
++    return t && t->view_src ? t->view_src : t;
++}
++
++bool on_vk(const ggml_tensor * t) {
++    return t && t->buffer && ggml_backend_buffer_is_vk(t->buffer);
++}
++
++void gather_stats(kt_state & st) {
++    if (st.stat_layers.empty() || !st.stat) {
++        return;
++    }
++    volatile uint32_t * w = (volatile uint32_t *) st.stat->ptr;
++    for (int il : st.stat_layers) {
++        const uint32_t polls = w[2 * il], ok = w[2 * il + 1];
++        st.gpu_applies++;
++        st.gpu_answered += ok ? 1 : 0;
++        if (!ok) {
++            // one line per late answer (the first 1000, then every 1000th), so a benchmark can tell which items had one
++            const uint64_t late = st.gpu_applies - st.gpu_answered;
++            if (late <= 1000 || late % 1000 == 0) {
++                GGML_LOG_WARN("ggml_vulkan: expert correction: layer %d answered late and stayed coarse (%llu late of %llu applies)\n",
++                              il, (unsigned long long) late, (unsigned long long) st.gpu_applies);
++            }
++        }
++        st.gpu_polls += polls;
++        st.gpu_polls_max = std::max<uint64_t>(st.gpu_polls_max, polls);
++        st.ring_polls[st.ring_polls_n++ % kt_state::RING] = polls;
++        w[2 * il] = 0;
++        w[2 * il + 1] = 0;
++    }
++    st.stat_layers.clear();
++}
++
++void record_export(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_vk_kt_layer & L) {
++    kt_state & st = S();
++    ggml_vk_sync_buffers(ctx, subctx);
++    ctx->unsynced_nodes_written.clear();
++    ctx->unsynced_nodes_read.clear();
++
++    L.seq = ++st.seq;
++    vk_op_kt_export_push_constants pc {};
++    pc.T          = (uint32_t) L.out->ne[1];
++    pc.n_embd     = (uint32_t) L.x->ne[0];
++    pc.n_used     = (uint32_t) L.ids->ne[0];
++    pc.seq        = L.seq;
++    pc.layer      = (uint32_t) L.il;
++    pc.slot_words = (L.seq & 1) * st.slot_words;
++    pc.x_off      = get_misalign_bytes(ctx, L.x) / 4;
++    pc.x_stride   = (uint32_t) (L.x->nb[1] / 4);
++    pc.ids_off    = get_misalign_bytes(ctx, L.ids) / 4;
++    pc.ids_stride = (uint32_t) (L.ids->nb[1] / 4);
++    pc.w_off      = get_misalign_bytes(ctx, L.w) / 4;
++    if (L.w->ne[0] == 1) {
++        pc.w_estride = (uint32_t) (L.w->nb[1] / 4);
++        pc.w_stride  = (uint32_t) (L.w->nb[2] / 4);
++    } else {
++        pc.w_estride = (uint32_t) (L.w->nb[0] / 4);
++        pc.w_stride  = (uint32_t) (L.w->nb[1] / 4);
++    }
++    vk_pipeline & p = ctx->device->pipeline_kt_export;
++    ggml_pipeline_request_descriptor_sets(ctx, p, 1);
++    ggml_vk_dispatch_pipeline(ctx, subctx, p,
++        { ggml_vk_tensor_subbuffer(ctx, L.x, true), ggml_vk_tensor_subbuffer(ctx, L.ids, true),
++          ggml_vk_tensor_subbuffer(ctx, L.w, true), ggml_vk_subbuffer(ctx, st.req, 0) },
++        pc, { 1, 1, 1 });
++    L.exported = true;
++}
++
++void record_apply(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_vk_kt_layer & L) {
++    kt_state & st = S();
++    ggml_vk_sync_buffers(ctx, subctx);
++    ctx->unsynced_nodes_written.clear();
++    ctx->unsynced_nodes_read.clear();
++
++    vk_op_kt_apply_push_constants pc {};
++    pc.T          = (uint32_t) L.out->ne[1];
++    pc.n_embd     = (uint32_t) L.out->ne[0];
++    pc.n_used     = (uint32_t) L.wt->ne[1];
++    pc.seq        = L.seq;
++    pc.slot_words = (L.seq & 1) * st.slot_words;
++    pc.max_polls  = st.max_polls;
++    pc.out_off    = get_misalign_bytes(ctx, L.out) / 4;
++    pc.out_stride = (uint32_t) (L.out->nb[1] / 4);
++    pc.wt_off     = get_misalign_bytes(ctx, L.wt) / 4;
++    pc.wt_estride = (uint32_t) (L.wt->nb[1] / 4);
++    pc.wt_stride  = (uint32_t) (L.wt->nb[2] / 4);
++    pc.stat_word  = (uint32_t) (2 * L.il);
++    vk_pipeline & p = ctx->device->pipeline_kt_apply;
++    ggml_pipeline_request_descriptor_sets(ctx, p, 1);
++    ggml_vk_dispatch_pipeline(ctx, subctx, p,
++        { ggml_vk_tensor_subbuffer(ctx, L.out, true), ggml_vk_tensor_subbuffer(ctx, L.wt, true),
++          ggml_vk_subbuffer(ctx, st.resp, 0), ggml_vk_subbuffer(ctx, st.stat, 0) },
++        pc, { 1, 1, 1 });
++    // the consumer of ffn_moe_out must wait for this write
++    ctx->unsynced_nodes_written.push_back(L.out);
++    ctx->unsynced_nodes_read.push_back(L.wt);
++    L.applied = true;
++    st.stat_layers.push_back(L.il);
++}
++
++} // namespace
++
++// ---- hooks called from ggml-vulkan.cpp ----
++
++void ggml_vk_kt_graph_begin(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph) {
++    ggml_vk_kt_graph & G = ctx->kt;
++    G.active = false;
++    G.pending = -1;
++    G.layers.clear();
++
++    kt_state & st = S();
++    if (!st.tried) {
++        init_from_env();
++    }
++    if (!st.ok) {
++        return;
++    }
++    std::lock_guard<std::mutex> lock(st.mtx);
++    gather_stats(st);
++    st.graphs++;
++    if (st.r.load() <= 0 && !st.dry) {
++        return;
++    }
++    if (!ensure_buffers(st, ctx->device)) {
++        return;
++    }
++
++    // find each layer's tensors by name
++    // the expert input is "attn_post_norm" in qwen35moe, "ffn_norm" in qwen3moe (slot 5) and "hc_mixed" in qwen4exp (slot 6,
++    // the streams mixed for the experts; the layer's first hc_mixed feeds attention, and the later one wins below)
++    struct found { const ggml_tensor * t[7] {}; };
++    static const char * prefixes[7] = { "attn_post_norm", "ffn_moe_topk", "ffn_moe_weights_norm", "ffn_moe_weighted", "ffn_moe_out", "ffn_norm", "hc_mixed" };
++    std::vector<found> by_layer;
++    for (int i = 0; i < cgraph->n_nodes; i++) {
++        const ggml_tensor * t = cgraph->nodes[i];
++        const char * nm = t->name;
++        if (nm[0] != 'a' && nm[0] != 'f' && nm[0] != 'h') {
++            continue;
++        }
++        for (int k = 0; k < 7; k++) {
++            const int il = name_layer(nm, prefixes[k]);
++            if (il >= 0 && il < 4096) {
++                if ((int) by_layer.size() <= il) {
++                    by_layer.resize(il + 1);
++                }
++                by_layer[il].t[k] = t;
++                break;
++            }
++        }
++    }
++    for (int il = 0; il < (int) by_layer.size(); il++) {
++        const found & f = by_layer[il];
++        if (!f.t[4]) {
++            continue;  // no routed MoE output of this layer in this graph
++        }
++        ggml_vk_kt_layer L;
++        L.il = il;
++        L.x = f.t[0] ? f.t[0] : f.t[5] ? f.t[5] : f.t[6];
++        L.ids = f.t[1];
++        L.w = f.t[2];
++        L.wt = f.t[3];
++        L.out = f.t[4];
++        bool ok = L.x && L.ids && L.w && L.wt && on_vk(L.x) && on_vk(L.ids) && on_vk(L.w) && on_vk(L.wt) && on_vk(L.out);
++        ok = ok && il < (int) st.layers.size() && st.layers[il].ok;
++        ok = ok && (st.layer_on.empty() || (il < (int) st.layer_on.size() && st.layer_on[il]));
++        if (ok) {
++            const int64_t T = L.out->ne[1], ne = L.out->ne[0], nu = L.ids->ne[0];
++            ok = T >= 1 && T <= st.max_T && ne == st.n_embd && nu >= 1 && nu <= 32 &&
++                 L.x->type == GGML_TYPE_F32 && L.w->type == GGML_TYPE_F32 && L.wt->type == GGML_TYPE_F32 &&
++                 L.out->type == GGML_TYPE_F32 && L.ids->type == GGML_TYPE_I32 &&
++                 L.x->ne[0] == ne && L.x->ne[1] == T && L.ids->ne[1] == T &&
++                 L.wt->ne[0] == ne && L.wt->ne[1] == nu && L.wt->ne[2] == T &&
++                 L.out->nb[0] == 4 && L.x->nb[0] == 4 && L.wt->nb[0] == 4 && L.ids->nb[0] == 4 &&
++                 ggml_nelements(L.w) == nu * T;
++            // the gated outputs must be this layer's expert outputs times these gates
++            ok = ok && L.wt->op == GGML_OP_MUL && base_of(L.wt->src[1]) == base_of(L.w);
++        }
++        if (ok) {
++            G.layers.push_back(L);
++            st.layers_corrected++;
++        } else {
++            st.layers_skipped++;
++        }
++    }
++    G.active = !G.layers.empty();
++    if (G.active) {
++        st.graphs_active++;
++    }
++}
++
++void ggml_vk_kt_before_node(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_cgraph * cgraph, int node_idx) {
++    ggml_vk_kt_graph & G = ctx->kt;
++    if (!G.active || G.pending < 0) {
++        return;
++    }
++    ggml_vk_kt_layer & L = G.layers[G.pending];
++    const int n = ctx->num_additional_fused_ops + 1;
++    bool reads = false, contains = false;
++    for (int i = 0; i < n && node_idx + i < cgraph->n_nodes; i++) {
++        const ggml_tensor * node = cgraph->nodes[node_idx + i];
++        if (node == L.out) {
++            contains = true;
++        }
++        for (int s = 0; s < GGML_MAX_SRC; s++) {
++            const ggml_tensor * src = node->src[s];
++            if (src && (src == L.out || src->view_src == L.out)) {
++                reads = true;
++            }
++        }
++    }
++    if (!reads) {
++        return;
++    }
++    if (contains) {
++        // ffn_moe_out is produced and consumed inside one fused op, so there is no point to swap it in
++        kt_state & st = S();
++        if (!st.warned_fused) {
++            st.warned_fused = true;
++            GGML_LOG_WARN("ggml_vulkan: expert correction: layer %d's ffn_moe_out is fused into its consumer; that layer stays coarse\n", L.il);
++        }
++        G.pending = -1;
++        return;
++    }
++    record_apply(ctx, subctx, L);
++    G.pending = -1;
++}
++
++void ggml_vk_kt_after_node(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_cgraph * cgraph, int node_idx) {
++    ggml_vk_kt_graph & G = ctx->kt;
++    if (!G.active) {
++        return;
++    }
++    const int n = ctx->num_additional_fused_ops + 1;
++    for (int i = 0; i < n && node_idx + i < cgraph->n_nodes; i++) {
++        const ggml_tensor * node = cgraph->nodes[node_idx + i];
++        for (int li = 0; li < (int) G.layers.size(); li++) {
++            ggml_vk_kt_layer & L = G.layers[li];
++            if (node == L.w && !L.exported) {
++                if (G.pending >= 0) {
++                    kt_state & st = S();
++                    if (!st.warned_pending) {
++                        st.warned_pending = true;
++                        GGML_LOG_WARN("ggml_vulkan: expert correction: layer %d was exported but never applied\n", G.layers[G.pending].il);
++                    }
++                }
++                record_export(ctx, subctx, L);
++                G.pending = li;
++            }
++        }
++    }
++}
++
++void ggml_vk_kt_graph_end(ggml_backend_vk_context * ctx) {
++    ggml_vk_kt_graph & G = ctx->kt;
++    if (G.active && G.pending >= 0) {
++        kt_state & st = S();
++        if (!st.warned_pending) {
++            st.warned_pending = true;
++            GGML_LOG_WARN("ggml_vulkan: expert correction: layer %d's ffn_moe_out is not consumed in this graph; that layer stays coarse\n",
++                          G.layers[G.pending].il);
++        }
++    }
++    G.pending = -1;
++    G.active = false;
++}
++
++// ---- public API ----
++
++int ggml_backend_vk_kt_init(const char * q4_gguf_path, int r, int n_threads) {
++    kt_state & st = S();
++    std::lock_guard<std::mutex> lock(st.mtx);
++    if (st.ok) {
++        st.r = r;
++        return 0;
++    }
++    if (!q4_gguf_path || !*q4_gguf_path) {
++        st.tried = true;
++        return 1;
++    }
++    return configure_locked(st, q4_gguf_path, r, n_threads) ? 0 : 2;
++}
++
++void ggml_backend_vk_kt_set_r(int r) {
++    S().r = r;
++}
++
++static void percentiles(const std::vector<uint32_t> & ring, uint64_t n, double scale, double * p50, double * p90, double * p99) {
++    const size_t m = (size_t) std::min<uint64_t>(n, kt_state::RING);
++    *p50 = *p90 = *p99 = 0;
++    if (m == 0) {
++        return;
++    }
++    std::vector<uint32_t> v(ring.begin(), ring.begin() + m);
++    std::sort(v.begin(), v.end());
++    *p50 = v[m / 2] * scale;
++    *p90 = v[std::min(m - 1, (size_t) (0.90 * m))] * scale;
++    *p99 = v[std::min(m - 1, (size_t) (0.99 * m))] * scale;
++}
++
++int ggml_backend_vk_kt_get_stats(double * out, int n) {
++    kt_state & st = S();
++    std::lock_guard<std::mutex> lock(st.mtx);
++    double c50, c90, c99, p50, p90, p99;
++    percentiles(st.ring_cpu, st.ring_cpu_n.load(std::memory_order_acquire), 0.1, &c50, &c90, &c99);
++    percentiles(st.ring_polls, st.ring_polls_n, 1.0, &p50, &p90, &p99);
++    const double v[] = {
++        (double) st.n_req.load(), (double) st.n_pairs.load(), st.cpu_ns.load() / 1e3, st.cpu_ns_max.load() / 1e3,
++        (double) st.gpu_applies, (double) st.gpu_answered, (double) st.gpu_polls, (double) st.gpu_polls_max,
++        (double) st.graphs, (double) st.graphs_active, (double) st.layers_corrected, (double) st.layers_skipped,
++        (double) st.n_bad.load(), (double) st.n_superseded.load(), (double) st.r.load(),
++        (double) st.prefetch_state.load(), st.prefetch_gb.load(), st.prefetch_s.load(), (double) st.max_polls,
++        c50, c90, c99, p50, p90, p99, (double) st.locked.load(),
++    };
++    const int nv = (int) (sizeof(v) / sizeof(v[0]));
++    for (int i = 0; i < n && i < nv; i++) {
++        out[i] = v[i];
++    }
++    return nv;
++}
++
++void ggml_backend_vk_kt_reset_stats(void) {
++    kt_state & st = S();
++    std::lock_guard<std::mutex> lock(st.mtx);
++    gather_stats(st);
++    st.n_req = 0;
++    st.n_pairs = 0;
++    st.cpu_ns = 0;
++    st.cpu_ns_max = 0;
++    st.n_bad = 0;
++    st.n_superseded = 0;
++    st.gpu_applies = st.gpu_answered = st.gpu_polls = st.gpu_polls_max = 0;
++    st.graphs = st.graphs_active = st.layers_corrected = st.layers_skipped = 0;
++    st.ring_cpu_n = 0;
++    st.ring_polls_n = 0;
++    st.ph_quant = st.ph_a = st.ph_b = st.ph_c = 0;
++    st.n_pred = st.pred_ns = st.pred_seen = st.pred_hit = 0;
++    st.pf_done = st.pf_aborted = st.pf_ns = st.gap_n = st.gap_ns = 0;
++}
++
++void ggml_backend_vk_kt_set_tuning(int pf_bytes, int fuse, int affinity) {
++    g_pf = std::max(0, pf_bytes);
++    g_fuse = fuse;
++    g_affinity = affinity;  // applies to threads started from now on
++}
++
++// CPU-only benchmark of the correction work, no GPU involved: n_iter requests of one token each, on random layers
++// (among those prefetched) and random distinct experts, so the weights stream from DRAM as they do in decode.
++// out: mean, p50, p90, p99 us per request; mean us in quantize, gate+up, activation, down; GB/s of expert weights;
++// experts per request; threads. Returns how many values it wrote, or -1 if no Q4 experts are loaded.
++int ggml_backend_vk_kt_bench(int r, int n_threads, int n_iter, double * out, int n_out) {
++    kt_state & st = S();
++    if (!st.ok || st.layers.empty()) {
++        return -1;
++    }
++    while (st.prefetch_state.load() == 1) {
++        std::this_thread::sleep_for(std::chrono::milliseconds(20));
++    }
++    // one pool per (threads, pinning), kept for later calls; its threads sleep when idle
++    static std::vector<std::pair<int, spin_pool *>> pools;
++    const int nt = std::max(1, n_threads);
++    const int key = nt * 2 + (g_affinity ? 1 : 0);
++    spin_pool * pool = nullptr;
++    for (auto & kp : pools) {
++        if (kp.first == key) {
++            pool = kp.second;
++        }
++    }
++    if (!pool) {
++        pool = new spin_pool();
++        pool->start(nt, st.spin_us);
++        pools.push_back({ key, pool });
++    }
++#ifdef _WIN32
++    DWORD_PTR old_mask = 0;
++    if (g_affinity) {
++        const int lp = worker_lp(0);
++        if (lp >= 0) {
++            old_mask = SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR) 1 << lp);
++        }
++    }
++#endif
++    std::vector<int> layers;
++    for (int il = 0; il < (int) st.layers.size(); il++) {
++        if (st.layers[il].ok && (st.layer_on.empty() || (il < (int) st.layer_on.size() && st.layer_on[il]))) {
++            layers.push_back(il);
++        }
++    }
++    kt_compute C;
++    C.init(pool, 1, st.n_embd, st.n_ff);
++    std::mt19937_64 rng(12345 + (uint64_t) r);
++    std::normal_distribution<float> nd(0.0f, 1.0f);
++    std::uniform_real_distribution<float> ud(0.05f, 1.0f);
++    const int nu = 8;
++    std::vector<float> x((size_t) st.n_embd), y((size_t) st.n_embd), gates(nu);
++    std::vector<int32_t> ids(nu);
++    uint32_t mask = 0;
++    for (auto & v : x) {
++        v = nd(rng);
++    }
++    std::vector<uint64_t> times;
++    times.reserve(n_iter);
++    phase_times tm;
++    double bytes = 0, experts = 0;
++    const int warmup = 32;
++    // LLAMA_KT_BENCH_WARM=1 loads each request's experts into the caches before timing it: a perfect predictor
++    const bool warm = env_int("LLAMA_KT_BENCH_WARM", 0) != 0;
++    prefetch_job pf;
++    std::vector<int> ord(nu);
++    const bool check = env_int("LLAMA_KT_BENCH_CHECK", 0) != 0 && cpu_has_avx2_fma_f16c();
++    double check_worst = 0;
++    for (int it = -warmup; it < n_iter; it++) {
++        const layer_weights & lw = st.layers[layers[rng() % layers.size()]];
++        float sum = 0;
++        for (int k = 0; k < nu; k++) {
++            for (;;) {
++                const int32_t e = (int32_t) (rng() % (uint64_t) lw.gate.n_expert);
++                bool dup = false;
++                for (int q = 0; q < k; q++) {
++                    dup = dup || ids[q] == e;
++                }
++                if (!dup) {
++                    ids[k] = e;
++                    break;
++                }
++            }
++            gates[k] = ud(rng);
++            sum += gates[k];
++        }
++        for (auto & g : gates) {
++            g /= sum;
++        }
++        if (warm) {
++            for (int k = 0; k < nu; k++) {
++                ord[k] = k;
++            }
++            std::sort(ord.begin(), ord.end(), [&](int a, int b) { return gates[a] > gates[b]; });
++            pf.clear();
++            for (int k = 0; k < std::min(r, nu); k++) {
++                const int e = ids[ord[k]];
++                pf.add(lw.gate.row(e, 0), lw.gate.expert_bytes);
++                pf.add(lw.up.row(e, 0), lw.up.expert_bytes);
++                pf.add(lw.down.row(e, 0), lw.down.expert_bytes);
++            }
++            pool->run(phase_touch, &pf);
++        }
++        if (check && it < 0) {
++            // LLAMA_KT_BENCH_CHECK=1: the same request with ggml-cpu's down kernel and with ours
++            std::vector<float> y_ref(y.size());
++            const int saved = g_fast_down;
++            g_fast_down = 0;
++            C.run(&lw, 1, nu, ids.data(), gates.data(), x.data(), std::min(r, nu), &mask, (uint8_t *) y_ref.data(), nullptr);
++            g_fast_down = 1;
++            C.run(&lw, 1, nu, ids.data(), gates.data(), x.data(), std::min(r, nu), &mask, (uint8_t *) y.data(), nullptr);
++            g_fast_down = saved;
++            double dmax = 0, ymax = 0;
++            for (size_t i = 0; i < y.size(); i++) {
++                dmax = std::max(dmax, (double) std::fabs(y[i] - y_ref[i]));
++                ymax = std::max(ymax, (double) std::fabs(y_ref[i]));
++            }
++            check_worst = std::max(check_worst, ymax > 0 ? dmax / ymax : dmax);
++        }
++        phase_times t1;
++        const auto t0 = std::chrono::steady_clock::now();
++        const int np = C.run(&lw, 1, nu, ids.data(), gates.data(), x.data(), std::min(r, nu), &mask, (uint8_t *) y.data(), &t1);
++        const uint64_t ns = ns_between(t0, std::chrono::steady_clock::now());
++        if (it >= 0) {
++            times.push_back(ns);
++            tm.quant += t1.quant;
++            tm.a += t1.a;
++            tm.b += t1.b;
++            tm.c += t1.c;
++            bytes += (double) np * (double) (lw.gate.expert_bytes + lw.up.expert_bytes + lw.down.expert_bytes);
++            experts += np;
++        }
++    }
++#ifdef _WIN32
++    if (old_mask) {
++        SetThreadAffinityMask(GetCurrentThread(), old_mask);
++    }
++#endif
++    if (check) {
++        GGML_LOG_INFO("ggml_vulkan: expert correction: fast down kernel vs ggml-cpu over %d requests at r = %d: worst |difference| %.3g of the largest output\n",
++                      warmup, r, check_worst);
++    }
++    if (times.empty()) {
++        return 0;
++    }
++    uint64_t total = 0;
++    for (auto t : times) {
++        total += t;
++    }
++    std::vector<uint64_t> s = times;
++    std::sort(s.begin(), s.end());
++    const double m = (double) times.size();
++    const double v[] = {
++        total / m / 1e3, s[s.size() / 2] / 1e3, s[std::min(s.size() - 1, (size_t) (0.90 * m))] / 1e3,
++        s[std::min(s.size() - 1, (size_t) (0.99 * m))] / 1e3,
++        tm.quant / m / 1e3, tm.a / m / 1e3, tm.b / m / 1e3, tm.c / m / 1e3,
++        bytes / (double) total, experts / m, (double) pool->n,
++    };
++    const int nv = (int) (sizeof(v) / sizeof(v[0]));
++    for (int i = 0; i < n_out && i < nv; i++) {
++        out[i] = v[i];
++    }
++    return nv;
++}
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index be7d5bf..cffa2b5 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -1086,6 +1086,10 @@ struct vk_device_struct {
+     // [2] is for whether to take n_experts from spec constant (0) or push constant (1)
+     vk_pipeline pipeline_topk_moe[num_topk_moe_pipelines][2];
+ 
++    // synchronous expert correction (ggml-vulkan-kt.cpp)
++    vk_pipeline pipeline_kt_export;
++    vk_pipeline pipeline_kt_apply;
++
+     std::vector<vk_pipeline_ref> all_pipelines;
+ 
+     vk::Fence fence;
+@@ -1341,11 +1345,73 @@ class vk_perf_logger {
+     uint32_t print_count {};
+ };
+ 
++// Synchronous expert correction (ggml-vulkan-kt.cpp): one MoE layer of the graph being recorded.
++struct ggml_vk_kt_layer {
++    int il = -1;
++    const ggml_tensor * x   = nullptr;  // attn_post_norm-il       expert input   [n_embd, T]
++    const ggml_tensor * ids = nullptr;  // ffn_moe_topk-il         chosen experts [n_used, T] (a view)
++    const ggml_tensor * w   = nullptr;  // ffn_moe_weights_norm-il gates          [1, n_used, T]
++    const ggml_tensor * wt  = nullptr;  // ffn_moe_weighted-il     gated outputs  [n_embd, n_used, T]
++    const ggml_tensor * out = nullptr;  // ffn_moe_out-il          their sum      [n_embd, T]
++    uint32_t seq = 0;
++    bool exported = false;
++    bool applied = false;
++};
++
++struct ggml_vk_kt_graph {
++    bool active = false;
++    int pending = -1;  // index into layers of the exported layer whose apply is not recorded yet
++    std::vector<ggml_vk_kt_layer> layers;
++};
++
++struct vk_op_kt_export_push_constants {
++    uint32_t T, n_embd, n_used, seq, layer, slot_words;
++    uint32_t x_off, x_stride, ids_off, ids_stride, w_off, w_estride, w_stride;
++};
++
++struct vk_op_kt_apply_push_constants {
++    uint32_t T, n_embd, n_used, seq, slot_words, max_polls;
++    uint32_t out_off, out_stride, wt_off, wt_estride, wt_stride, stat_word;
++};
++
++// Uploads from host memory the device cannot read, such as a file mapping (ggml_vk_upload_staged): a ring of pinned
++// staging buffers. The CPU packs uploads into one slot while the GPU copies the slots submitted before it, and the
++// copies are waited for only when the device is used next (ggml_vk_upload_staged_drain).
++struct vk_staged_upload {
++    bool tried = false;
++    bool enabled = false;
++    size_t chunk = 0;
++    size_t next = 0;
++    vk_queue * q = nullptr;
++    vk::CommandPool pool;
++    std::vector<vk_buffer> bufs;
++    std::vector<vk::CommandBuffer> cmds;
++    std::vector<vk::Fence> fences;
++    std::vector<bool> busy;
++
++    bool open = false;          // slot cur is being filled and its command buffer recorded
++    size_t cur = 0;
++    size_t fill = 0;
++    size_t submit_min = 0;      // an upload that leaves the slot this full submits it
++    bool need_barrier = true;   // the next slot must wait for the work submitted before it
++
++    // GGML_VK_UPLOAD_STATS: totals for this path and for the single staging buffer it replaces
++    bool stats = false;
++    uint64_t n_calls = 0, n_bytes = 0, n_submits = 0, n_drains = 0;
++    double t_append = 0, t_memcpy = 0, t_wait = 0, t_drain = 0;
++    uint64_t n_sync_calls = 0, n_sync_bytes = 0;
++    double t_sync = 0;
++};
++
+ struct ggml_backend_vk_context {
+     std::string name;
+ 
+     vk_device device;
+ 
++    ggml_vk_kt_graph kt;
++
++    vk_staged_upload staged;
++
+     // Workaround for drivers moving VRAM contents off the GPU when idle
+     std::promise<void> keepalive_stop;
+     std::thread keepalive_thread;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index f0b5442..eb554eb 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -3499,6 +3499,21 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+         return is_rdna3_or_4 ? 4u : rows;
+     };
+     uint32_t rm_iq = 2 * rm_kq;
++    // Rows per workgroup of the one-token MUL_MAT_ID kernels for IQ types. Each workgroup first copies its type's
++    // lookup grid into shared memory (2 KB for IQ2_XXS, 8 KB for IQ2_S), and the expert matrices of small-expert MoE
++    // models are small, so more rows per workgroup spread that copy over more work. On an Arc B580 (Xe2, Windows),
++    // 256 experts x 8 used, 2048 <-> 512: IQ2_XXS 18.1 -> 15.1 us at 8 rows, IQ2_S 56 -> 31 us at 16 rows.
++    // GGML_VK_RM_IQ_ID overrides all IQ types (experiments).
++    uint32_t rm_iq_id = rm_iq;
++    uint32_t rm_iq2xxs_id = rm_iq;
++    uint32_t rm_iq2s_id = rm_iq;
++    if (device->vendor_id == VK_VENDOR_ID_INTEL && device->architecture == vk_device_architecture::INTEL_XE2) {
++        rm_iq2xxs_id = 8;
++        rm_iq2s_id = 16;
++    }
++    if (const char * e = getenv("GGML_VK_RM_IQ_ID")) {
++        rm_iq_id = rm_iq2xxs_id = rm_iq2s_id = (uint32_t) std::max(1, atoi(e));
++    }
+ 
+     const bool use_subgroups = device->subgroup_arithmetic;
+     // The Imagination proprietary compiler rejects the subgroup-only dequant mul_mat_vec
+@@ -3660,17 +3675,17 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_Q6_K], "mul_mat_vec_id_q6_k_f32",       arr_dmmv_id_q6_k_f32_f32_len[reduc16],    arr_dmmv_id_q6_k_f32_f32_data[reduc16],    "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq}, 1, true, use_subgroups16, force_subgroup_size16);
+         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_TQ1_0], "mul_mat_vec_id_tq1_0_f32",     arr_dmmv_id_tq1_0_f32_f32_len[reduc16],   arr_dmmv_id_tq1_0_f32_f32_data[reduc16],   "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq}, 1, true, use_subgroups16, force_subgroup_size16);
+         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_TQ2_0], "mul_mat_vec_id_tq2_0_f32",     arr_dmmv_id_tq2_0_f32_f32_len[reduc16],   arr_dmmv_id_tq2_0_f32_f32_data[reduc16],   "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq}, 1, true, use_subgroups16, force_subgroup_size16);
+-        ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_IQ1_S],   "mul_mat_vec_id_iq1_s_f32",   arr_dmmv_id_iq1_s_f32_f32_len[reduc16],   arr_dmmv_id_iq1_s_f32_f32_data[reduc16],   "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq}, 1, true, use_subgroups16, force_subgroup_size16);
+-        ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_IQ1_M],   "mul_mat_vec_id_iq1_m_f32",   arr_dmmv_id_iq1_m_f32_f32_len[reduc16],   arr_dmmv_id_iq1_m_f32_f32_data[reduc16],   "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq}, 1, true, use_subgroups16, force_subgroup_size16);
+-        ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_IQ2_XXS], "mul_mat_vec_id_iq2_xxs_f32", arr_dmmv_id_iq2_xxs_f32_f32_len[reduc16], arr_dmmv_id_iq2_xxs_f32_f32_data[reduc16], "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq}, 1, true, use_subgroups16, force_subgroup_size16);
+-        ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_IQ2_XS],  "mul_mat_vec_id_iq2_xs_f32",  arr_dmmv_id_iq2_xs_f32_f32_len[reduc16],  arr_dmmv_id_iq2_xs_f32_f32_data[reduc16],  "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq}, 1, true, use_subgroups16, force_subgroup_size16);
+-        ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_IQ2_S],   "mul_mat_vec_id_iq2_s_f32",   arr_dmmv_id_iq2_s_f32_f32_len[reduc16],   arr_dmmv_id_iq2_s_f32_f32_data[reduc16],   "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq}, 1, true, use_subgroups16, force_subgroup_size16);
+-        ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_IQ3_XXS], "mul_mat_vec_id_iq3_xxs_f32", arr_dmmv_id_iq3_xxs_f32_f32_len[reduc16], arr_dmmv_id_iq3_xxs_f32_f32_data[reduc16], "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq}, 1, true, use_subgroups16, force_subgroup_size16);
+-        ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_IQ3_S],   "mul_mat_vec_id_iq3_s_f32",   arr_dmmv_id_iq3_s_f32_f32_len[reduc16],   arr_dmmv_id_iq3_s_f32_f32_data[reduc16],   "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq}, 1, true, use_subgroups16, force_subgroup_size16);
+-        ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_IQ4_XS],  "mul_mat_vec_id_iq4_xs_f32",  arr_dmmv_id_iq4_xs_f32_f32_len[reduc16],  arr_dmmv_id_iq4_xs_f32_f32_data[reduc16],  "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq}, 1, true, use_subgroups16, force_subgroup_size16);
+-        ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_IQ4_NL],  "mul_mat_vec_id_iq4_nl_f32",  arr_dmmv_id_iq4_nl_f32_f32_len[reduc16],  arr_dmmv_id_iq4_nl_f32_f32_data[reduc16],  "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq}, 1, true, use_subgroups16, force_subgroup_size16);
+-        ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_MXFP4],   "mul_mat_vec_id_mxfp4_f32",   OCP_DMMV_LEN(arr_dmmv_id_mxfp4_f32_f32, reduc16), OCP_DMMV_DATA(arr_dmmv_id_mxfp4_f32_f32, reduc16), "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq}, 1, true, use_subgroups16, force_subgroup_size16);
+-        ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_NVFP4],   "mul_mat_vec_id_nvfp4_f32",   OCP_DMMV_LEN(arr_dmmv_id_nvfp4_f32_f32, reduc16), OCP_DMMV_DATA(arr_dmmv_id_nvfp4_f32_f32, reduc16), "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq}, 1, true, use_subgroups16, force_subgroup_size16);
++        ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_IQ1_S],   "mul_mat_vec_id_iq1_s_f32",   arr_dmmv_id_iq1_s_f32_f32_len[reduc16],   arr_dmmv_id_iq1_s_f32_f32_data[reduc16],   "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq_id, 1, 1}, {wg_size_subgroup16, rm_iq_id}, 1, true, use_subgroups16, force_subgroup_size16);
++        ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_IQ1_M],   "mul_mat_vec_id_iq1_m_f32",   arr_dmmv_id_iq1_m_f32_f32_len[reduc16],   arr_dmmv_id_iq1_m_f32_f32_data[reduc16],   "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq_id, 1, 1}, {wg_size_subgroup16, rm_iq_id}, 1, true, use_subgroups16, force_subgroup_size16);
++        ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_IQ2_XXS], "mul_mat_vec_id_iq2_xxs_f32", arr_dmmv_id_iq2_xxs_f32_f32_len[reduc16], arr_dmmv_id_iq2_xxs_f32_f32_data[reduc16], "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq2xxs_id, 1, 1}, {wg_size_subgroup16, rm_iq2xxs_id}, 1, true, use_subgroups16, force_subgroup_size16);
++        ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_IQ2_XS],  "mul_mat_vec_id_iq2_xs_f32",  arr_dmmv_id_iq2_xs_f32_f32_len[reduc16],  arr_dmmv_id_iq2_xs_f32_f32_data[reduc16],  "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq_id, 1, 1}, {wg_size_subgroup16, rm_iq_id}, 1, true, use_subgroups16, force_subgroup_size16);
++        ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_IQ2_S],   "mul_mat_vec_id_iq2_s_f32",   arr_dmmv_id_iq2_s_f32_f32_len[reduc16],   arr_dmmv_id_iq2_s_f32_f32_data[reduc16],   "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq2s_id, 1, 1}, {wg_size_subgroup16, rm_iq2s_id}, 1, true, use_subgroups16, force_subgroup_size16);
++        ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_IQ3_XXS], "mul_mat_vec_id_iq3_xxs_f32", arr_dmmv_id_iq3_xxs_f32_f32_len[reduc16], arr_dmmv_id_iq3_xxs_f32_f32_data[reduc16], "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq_id, 1, 1}, {wg_size_subgroup16, rm_iq_id}, 1, true, use_subgroups16, force_subgroup_size16);
++        ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_IQ3_S],   "mul_mat_vec_id_iq3_s_f32",   arr_dmmv_id_iq3_s_f32_f32_len[reduc16],   arr_dmmv_id_iq3_s_f32_f32_data[reduc16],   "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq_id, 1, 1}, {wg_size_subgroup16, rm_iq_id}, 1, true, use_subgroups16, force_subgroup_size16);
++        ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_IQ4_XS],  "mul_mat_vec_id_iq4_xs_f32",  arr_dmmv_id_iq4_xs_f32_f32_len[reduc16],  arr_dmmv_id_iq4_xs_f32_f32_data[reduc16],  "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq_id, 1, 1}, {wg_size_subgroup16, rm_iq_id}, 1, true, use_subgroups16, force_subgroup_size16);
++        ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_IQ4_NL],  "mul_mat_vec_id_iq4_nl_f32",  arr_dmmv_id_iq4_nl_f32_f32_len[reduc16],  arr_dmmv_id_iq4_nl_f32_f32_data[reduc16],  "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq_id, 1, 1}, {wg_size_subgroup16, rm_iq_id}, 1, true, use_subgroups16, force_subgroup_size16);
++        ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_MXFP4],   "mul_mat_vec_id_mxfp4_f32",   OCP_DMMV_LEN(arr_dmmv_id_mxfp4_f32_f32, reduc16), OCP_DMMV_DATA(arr_dmmv_id_mxfp4_f32_f32, reduc16), "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq_id, 1, 1}, {wg_size_subgroup16, rm_iq_id}, 1, true, use_subgroups16, force_subgroup_size16);
++        ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_NVFP4],   "mul_mat_vec_id_nvfp4_f32",   OCP_DMMV_LEN(arr_dmmv_id_nvfp4_f32_f32, reduc16), OCP_DMMV_DATA(arr_dmmv_id_nvfp4_f32_f32, reduc16), "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq_id, 1, 1}, {wg_size_subgroup16, rm_iq_id}, 1, true, use_subgroups16, force_subgroup_size16);
+         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_F8_E4M3],   "mul_mat_vec_id_f8_e4m3_f32",   arr_dmmv_id_f8_e4m3_f32_f32_len[reduc16], arr_dmmv_id_f8_e4m3_f32_f32_data[reduc16], "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq}, 1, true, use_subgroups16, force_subgroup_size16);
+ 
+ #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
+@@ -4300,6 +4315,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+         ggml_vk_create_pipeline(device, device->pipeline_count_experts, "count_experts", count_experts_len, count_experts_data, "main", 3, sizeof(vk_op_count_experts_push_constants), {1, 1, 1}, {}, 1, true);
+     }
+ 
++    // synchronous expert correction (ggml-vulkan-kt.cpp): one workgroup each
++    ggml_vk_create_pipeline(device, device->pipeline_kt_export, "kt_export", kt_export_len, kt_export_data, "main", 4, sizeof(vk_op_kt_export_push_constants), {1, 1, 1}, {}, 1);
++    ggml_vk_create_pipeline(device, device->pipeline_kt_apply, "kt_apply", kt_apply_len, kt_apply_data, "main", 4, sizeof(vk_op_kt_apply_push_constants), {1, 1, 1}, {}, 1);
++
+     // comb holds a token's 4x4 matrix in one 16-lane slice of a subgroup, so it
+     // needs at least 16 lanes, pinned to a known size.
+     if (device->subgroup_basic && device->subgroup_shuffle && device->subgroup_require_full_support && device->subgroup_size >= 16) {
+@@ -5102,6 +5121,11 @@ vk_device ggml_vk_get_device(size_t idx) {
+         } else {
+             // Limit batching of allocations to 1GB by default to avoid fragmentation issues
+             device->suballocation_block_size = 1024*1024*1024;
++            // Intel discrete GPUs on Windows: 1 GB blocks sometimes land in slow memory (Arc B580, 2 Dec: Qwen3.5 decode
++            // 24 against 70 tokens/s, Qwen3-30B's 2.4 GB context cache 2.7 against 27 at 24K deep); 256 MB blocks do not
++            if (device->vendor_id == VK_VENDOR_ID_INTEL && device->properties.deviceType == vk::PhysicalDeviceType::eDiscreteGpu) {
++                device->suballocation_block_size = 256*1024*1024;
++            }
+         }
+         device->suballocation_block_size = std::min(device->suballocation_block_size, device->max_memory_allocation_size);
+ 
+@@ -6745,6 +6769,11 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec_id(ggml_backend_vk_context
+         return ctx->device->pipeline_dequant_mul_mat_vec_id_q8_1_f32[dmmv_wg][a_type];
+     }
+ 
++    // experiment: GGML_VK_DMMV_ID_WG=s|l forces the subgroup-sized or the large workgroup for float MUL_MAT_ID
++    static const char * dmmv_id_wg_env = getenv("GGML_VK_DMMV_ID_WG");
++    if (dmmv_id_wg_env && dmmv_id_wg_env[0] == 's') { dmmv_wg = DMMV_WG_SIZE_SUBGROUP; }
++    if (dmmv_id_wg_env && dmmv_id_wg_env[0] == 'l') { dmmv_wg = DMMV_WG_SIZE_LARGE; }
++
+     return ctx->device->pipeline_dequant_mul_mat_vec_id_f32[dmmv_wg][a_type];
+ }
+ 
+@@ -14332,6 +14361,9 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
+ 
+     vk_context compute_ctx = ggml_vk_get_compute_ctx(ctx);
+ 
++    // synchronous expert correction: swap in the CPU's experts before the first reader of ffn_moe_out
++    ggml_vk_kt_before_node(ctx, compute_ctx, cgraph, node_idx);
++
+     {
+         // This logic detects dependencies between modes in the graph and calls ggml_vk_sync_buffers
+         // to synchronize them. This handles most "normal" synchronization when computing the graph, and when
+@@ -14851,6 +14883,9 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
+     // the submit path below can end the command buffer, so close the region first
+     dbg.close();
+ 
++    // synchronous expert correction: hand the router's choice to the CPU as soon as it is recorded
++    ggml_vk_kt_after_node(ctx, compute_ctx, cgraph, node_idx);
++
+     ctx->tensor_ctxs[node_idx] = compute_ctx;
+ 
+ #if defined(GGML_VULKAN_CHECK_RESULTS)
+@@ -14962,6 +14997,220 @@ void ggml_vk_graph_cleanup(ggml_backend_vk_context * ctx) {
+     ctx->descriptor_set_idx = 0;
+ }
+ 
++static double ggml_vk_upload_now() {
++    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++
++static void ggml_vk_upload_staged_wait(ggml_backend_vk_context * ctx, size_t k) {
++    vk_staged_upload & st = ctx->staged;
++    VK_CHECK(ctx->device->device.waitForFences({ st.fences[k] }, true, UINT64_MAX), "staged upload waitForFences", ctx->device);
++    ctx->device->device.resetFences({ st.fences[k] });
++    st.busy[k] = false;
++}
++
++// submits the slot being filled
++static void ggml_vk_upload_staged_submit(ggml_backend_vk_context * ctx) {
++    vk_staged_upload & st = ctx->staged;
++    if (!st.open) {
++        return;
++    }
++    vk::CommandBuffer cb = st.cmds[st.cur];
++    cb.end();
++    vk::SubmitInfo si(0, nullptr, nullptr, 1, &cb);
++    st.q->handle->submit(si, st.fences[st.cur]);
++    st.busy[st.cur] = true;
++    st.open = false;
++    st.n_submits++;
++}
++
++// Submits the slot being filled and waits for every staged copy. Runs before anything else uses the device: computing
++// a graph, synchronizing, events. Until then uploads only queue up, so one split's many small expert copies stream out.
++static void ggml_vk_upload_staged_drain(ggml_backend_vk_context * ctx) {
++    vk_staged_upload & st = ctx->staged;
++    if (!st.enabled) {
++        return;
++    }
++    ggml_vk_upload_staged_submit(ctx);
++    double t0 = -1.0;
++    for (size_t k = 0; k < st.busy.size(); k++) {
++        if (st.busy[k]) {
++            if (st.stats && t0 < 0) {
++                t0 = ggml_vk_upload_now();
++            }
++            ggml_vk_upload_staged_wait(ctx, k);
++        }
++    }
++    if (st.stats && t0 >= 0) {
++        st.t_drain += ggml_vk_upload_now() - t0;
++        st.n_drains++;
++    }
++    // whatever is submitted next may read or overwrite what these copies wrote
++    st.need_barrier = true;
++}
++
++static void ggml_vk_upload_staged_free(ggml_backend_vk_context * ctx) {
++    vk_staged_upload & st = ctx->staged;
++    ggml_vk_upload_staged_drain(ctx);
++    if (st.stats && (st.n_calls > 0 || st.n_sync_calls > 0)) {
++        // straight to stderr: the tools that measure uploads (llama-bench, llama-perplexity) drop the library's log by default
++        const double t = st.t_append + st.t_drain;
++        fprintf(stderr, "ggml_vulkan: staged uploads: %.2f GB in %llu calls and %llu submits, %.3f s (%.2f GB/s): packing %.3f s "
++                        "(memcpy %.3f s, %.2f GB/s; waiting for a free slot %.3f s), waiting before use %.3f s in %llu drains; "
++                        "single staging buffer: %.2f GB in %llu calls, %.3f s (%.2f GB/s)\n",
++            st.n_bytes / 1e9, (unsigned long long) st.n_calls, (unsigned long long) st.n_submits, t, t > 0 ? st.n_bytes / 1e9 / t : 0.0,
++            st.t_append, st.t_memcpy, st.t_memcpy > 0 ? st.n_bytes / 1e9 / st.t_memcpy : 0.0, st.t_wait, st.t_drain,
++            (unsigned long long) st.n_drains,
++            st.n_sync_bytes / 1e9, (unsigned long long) st.n_sync_calls, st.t_sync, st.t_sync > 0 ? st.n_sync_bytes / 1e9 / st.t_sync : 0.0);
++    }
++    st.n_calls = st.n_bytes = st.n_submits = st.n_drains = st.n_sync_calls = st.n_sync_bytes = 0;
++    st.t_append = st.t_memcpy = st.t_wait = st.t_drain = st.t_sync = 0;
++
++    for (size_t k = 0; k < st.fences.size(); k++) {
++        ctx->device->device.destroyFence(st.fences[k]);
++    }
++    st.fences.clear();
++    st.busy.clear();
++    for (auto & b : st.bufs) {
++        ggml_vk_destroy_buffer(b);
++    }
++    st.bufs.clear();
++    st.cmds.clear();
++    if (st.pool) {
++        ctx->device->device.destroyCommandPool(st.pool);
++        st.pool = nullptr;
++    }
++    st.enabled = false;
++}
++
++// Sets up the staging ring on first use. GGML_VK_STAGED_UPLOAD=0 keeps the single staging buffer; GGML_VK_STAGED_CHUNK_MB
++// (default 16) and GGML_VK_STAGED_SLOTS (default 4) size the ring; the copies go to the device's transfer queue when it
++// has a separate one (on the Arc B580 a copy engine, 4.9 against 4.35 GB/s from the compute queue), or to the compute
++// queue with GGML_VK_STAGED_QUEUE=compute; GGML_VK_UPLOAD_STATS prints the totals when the backend is freed.
++static bool ggml_vk_upload_staged_init(ggml_backend_vk_context * ctx) {
++    vk_staged_upload & st = ctx->staged;
++    if (st.tried) {
++        return st.enabled;
++    }
++    st.tried = true;
++    st.stats = getenv("GGML_VK_UPLOAD_STATS") != nullptr;
++
++    const char * on = getenv("GGML_VK_STAGED_UPLOAD");
++    if (on != nullptr && atoi(on) == 0) {
++        return false;
++    }
++    const char * mb = getenv("GGML_VK_STAGED_CHUNK_MB");
++    const char * ns = getenv("GGML_VK_STAGED_SLOTS");
++    const char * qn = getenv("GGML_VK_STAGED_QUEUE");
++    st.chunk = (size_t) std::max(1, mb != nullptr ? atoi(mb) : 16) * 1024 * 1024;
++    // GGML_VK_STAGED_SUBMIT_KB: how full an upload leaves a slot before it is submitted (default half the slot)
++    const char * sk = getenv("GGML_VK_STAGED_SUBMIT_KB");
++    st.submit_min = sk != nullptr ? std::min(st.chunk, (size_t) std::max(64, atoi(sk)) * 1024) : st.chunk / 2;
++    const uint32_t n_slots = (uint32_t) std::max(2, ns != nullptr ? atoi(ns) : 4);
++    const bool use_transfer = !(qn != nullptr && strcmp(qn, "compute") == 0) && !ctx->device->single_queue;
++    st.q = use_transfer ? ctx->device->transfer_queue.get() : ctx->device->compute_queue.get();
++
++    try {
++        vk::CommandPoolCreateInfo pci(vk::CommandPoolCreateFlagBits::eResetCommandBuffer | vk::CommandPoolCreateFlagBits::eTransient,
++                                      st.q->queue_family_index);
++        st.pool = ctx->device->device.createCommandPool(pci);
++        vk::CommandBufferAllocateInfo cai(st.pool, vk::CommandBufferLevel::ePrimary, n_slots);
++        st.cmds = ctx->device->device.allocateCommandBuffers(cai);
++        for (uint32_t k = 0; k < n_slots; k++) {
++            st.bufs.push_back(ggml_vk_create_buffer_check(ctx->device, st.chunk,
++                vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
++                vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent));
++            st.fences.push_back(ctx->device->device.createFence({}));
++        }
++    } catch (const vk::SystemError & e) {
++        GGML_LOG_WARN("ggml_vulkan: staged uploads are off, setting them up failed: %s\n", e.what());
++        const bool stats = st.stats;
++        ggml_vk_upload_staged_free(ctx);
++        st.stats = stats;
++        return false;
++    }
++    st.busy.assign(n_slots, false);
++    st.next = 0;
++    st.open = false;
++    st.need_barrier = true;
++    st.enabled = true;
++    return true;
++}
++
++// Queues a copy of size bytes from src, which the device cannot read directly (e.g. a file mapping), to dst at dst_offset.
++// The bytes are packed into the ring's current slot right away, so src can be reused on return, as with the single
++// staging buffer. But the copy is only submitted once the slot is half full, and only waited for when the device is used
++// next (ggml_vk_upload_staged_drain): the CPU packs the next slot while the GPU copies the ones before it, instead of
++// one wait per upload. The MoE copy callback makes thousands of 1-3 MB uploads per batch, one per run of used experts.
++static void ggml_vk_upload_staged(ggml_backend_vk_context * ctx, vk_buffer & dst, size_t dst_offset, const void * src, size_t size) {
++    vk_staged_upload & st = ctx->staged;
++    const double t0 = st.stats ? ggml_vk_upload_now() : 0.0;
++    const size_t total = size;
++
++    // Work recorded but not yet submitted must not be overtaken: submit it and wait (this drains the ring too). Work already
++    // on the compute queue is ordered by the barrier below, unless the copies go to another queue.
++    const bool unsubmitted = !ctx->compute_ctx.expired() || (ctx->device->async_use_transfer_queue && !ctx->transfer_ctx.expired());
++    const bool other_queue = st.q != ctx->device->compute_queue.get();
++    if (unsubmitted || (other_queue && (ctx->submit_pending || ctx->almost_ready_fence_pending))) {
++        ggml_vk_synchronize(ctx);
++    }
++
++    const uint8_t * p = (const uint8_t *) src;
++    while (size > 0) {
++        if (!st.open) {
++            const size_t k = st.next;
++            st.next = (st.next + 1) % st.bufs.size();
++            if (st.busy[k]) {
++                const double tw = st.stats ? ggml_vk_upload_now() : 0.0;
++                ggml_vk_upload_staged_wait(ctx, k);
++                if (st.stats) {
++                    st.t_wait += ggml_vk_upload_now() - tw;
++                }
++            }
++            st.cur  = k;
++            st.fill = 0;
++            st.open = true;
++
++            vk::CommandBuffer cb = st.cmds[k];
++            cb.reset();
++            cb.begin({ vk::CommandBufferUsageFlagBits::eOneTimeSubmit });
++            if (st.need_barrier) {
++                // after the work submitted before, e.g. compute that still reads the old contents of the destinations
++                // (the barrier is built in place: windows.h defines MemoryBarrier as a macro)
++                cb.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eTransfer, {},
++                                   { { { vk::AccessFlagBits::eMemoryWrite }, { vk::AccessFlagBits::eTransferWrite } } }, {}, {});
++                st.need_barrier = false;
++            }
++        }
++
++        const size_t n = std::min(size, st.chunk - st.fill);
++        const double tm = st.stats ? ggml_vk_upload_now() : 0.0;
++        memcpy((uint8_t *) st.bufs[st.cur]->ptr + st.fill, p, n);
++        if (st.stats) {
++            st.t_memcpy += ggml_vk_upload_now() - tm;
++        }
++        st.cmds[st.cur].copyBuffer(st.bufs[st.cur]->buffer, dst->buffer, vk::BufferCopy(st.fill, dst_offset, n));
++
++        st.fill    += n;
++        p          += n;
++        dst_offset += n;
++        size       -= n;
++        if (st.fill == st.chunk) {
++            ggml_vk_upload_staged_submit(ctx);
++        }
++    }
++
++    // a slot filled past submit_min (default half) goes now; a smaller one waits for the next upload to join it
++    if (st.open && st.fill >= st.submit_min) {
++        ggml_vk_upload_staged_submit(ctx);
++    }
++
++    if (st.stats) {
++        st.t_append += ggml_vk_upload_now() - t0;
++        st.n_calls++;
++        st.n_bytes += total;
++    }
++}
++
+ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
+     VK_LOG_DEBUG("ggml_vk_cleanup(" << ctx->name << ")");
+     if (ctx->keepalive_thread.joinable()) {
+@@ -14972,6 +15221,7 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
+     ctx->compute_ctx.reset();
+     // wait for any pending command buffers to finish
+     ggml_vk_synchronize(ctx);
++    ggml_vk_upload_staged_free(ctx);
+ 
+     ggml_vk_graph_cleanup(ctx);
+ 
+@@ -15354,6 +15604,24 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
+ 
+     ggml_backend_vk_buffer_context * buf_ctx = (ggml_backend_vk_buffer_context *)tensor->buffer->context;
+ 
++    vk_buffer buf = buf_ctx->dev_buffer;
++
++    auto dst_offset = vk_tensor_offset(tensor) + tensor->view_offs + offset;
++
++    // Contiguous uploads from memory the device cannot read (not pinned, e.g. a file mapping) are packed into the
++    // staging ring, checked before a compute context is opened for them, so that they keep streaming.
++    const size_t staging_size = size * n_copies;
++    const bool contiguous = n_copies == 1 || (size == stride_tensor && size == stride_data);
++    if (contiguous && staging_size >= 64 * 1024 && ggml_vk_upload_staged_init(ctx)) {
++        vk_buffer pinned = nullptr;
++        size_t pinned_offset = 0;
++        ggml_vk_host_get(ctx->device, data, pinned, pinned_offset);
++        if (pinned == nullptr) {
++            ggml_vk_upload_staged(ctx, buf, dst_offset, data, staging_size);
++            return;
++        }
++    }
++
+     vk_context cpy_ctx;
+ 
+     if (ctx->device->async_use_transfer_queue) {
+@@ -15362,14 +15630,11 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
+         cpy_ctx = ggml_vk_get_compute_ctx(ctx);
+     }
+ 
+-    vk_buffer buf = buf_ctx->dev_buffer;
+-
+-    auto dst_offset = vk_tensor_offset(tensor) + tensor->view_offs + offset;
+-
+     bool ret = ggml_vk_buffer_write_2d_async(cpy_ctx, buf, dst_offset, data, stride_data, stride_tensor, size, n_copies);
+ 
+     if (!ret) {
+-        const size_t staging_size = size * n_copies;
++        const double t_sync = ctx->staged.stats ? ggml_vk_upload_now() : 0.0;
++
+         ggml_vk_ensure_sync_staging_buffer(ctx, staging_size);
+         ggml_vk_sync_buffers(nullptr, cpy_ctx);
+ 
+@@ -15397,6 +15662,12 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
+             }
+         }
+         ggml_vk_synchronize(ctx);
++
++        if (ctx->staged.stats) {
++            ctx->staged.n_sync_calls++;
++            ctx->staged.n_sync_bytes += staging_size;
++            ctx->staged.t_sync += ggml_vk_upload_now() - t_sync;
++        }
+     }
+ }
+ 
+@@ -15535,6 +15806,8 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
+ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
+     VK_LOG_DEBUG("ggml_vk_synchronize()");
+ 
++    ggml_vk_upload_staged_drain(ctx);
++
+     bool do_transfer = !ctx->compute_ctx.expired();
+ 
+     if (ggml_vk_submit_transfer_ctx(ctx)) {
+@@ -16371,6 +16644,22 @@ uint32_t ggml_vk_fuse_multi_add(ggml_backend_vk_context * ctx, const struct ggml
+         }
+     }
+ 
++    // Expert correction: a corrected layer's ffn_moe_out must end its fused op, so the correction can be applied
++    // before the next node reads it. In qwen3moe the expert sum runs straight into the residual add.
++    if (ctx->kt.active) {
++        for (int32_t i = 0; i + 1 < num_adds; ++i) {
++            const ggml_tensor * n = cgraph->nodes[node_idx + i];
++            bool is_out = false;
++            for (const auto & L : ctx->kt.layers) {
++                if (L.out == n) { is_out = true; break; }
++            }
++            if (is_out) {
++                num_adds = i + 1;
++                break;
++            }
++        }
++    }
++
+     // Verify we can fuse these
+     ggml_op adds[MAX_FUSED_ADDS];
+     for (int32_t i = 0; i < num_adds; ++i) {
+@@ -16405,10 +16694,15 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
+     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
+ 
++    // the graph may read what the staging ring is still copying
++    ggml_vk_upload_staged_drain(ctx);
++
+     ctx->device->diag_cgraph = nullptr;
+     ctx->device->diag_prev_start = -1;
+     ctx->device->diag_prev_end = -1;
+ 
++    ggml_vk_kt_graph_begin(ctx, cgraph);
++
+     if (vk_instance.debug_utils_support) {
+         ctx->device->debug_cmdbuf_idx = 0;
+     }
+@@ -16865,6 +17159,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+ 
+     ctx->last_total_flops = total_flops;
+ 
++    ggml_vk_kt_graph_end(ctx);
++
+     if (vk_perf_logger_enabled) {
+         // End the command buffer and submit/wait
+         GGML_ASSERT(!ctx->compute_ctx.expired());
+@@ -17309,6 +17605,9 @@ static void ggml_backend_vk_event_record(ggml_backend_t backend, ggml_backend_ev
+     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
+     vk_event *vkev = (vk_event *)event->context;
+ 
++    // the event must cover the staged copies
++    ggml_vk_upload_staged_drain(ctx);
++
+     ggml_vk_submit_transfer_ctx(ctx);
+ 
+     vk_context compute_ctx = ggml_vk_get_compute_ctx(ctx);
+@@ -17347,6 +17646,8 @@ static void ggml_backend_vk_event_wait(ggml_backend_t backend, ggml_backend_even
+     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
+     vk_event *vkev = (vk_event *)event->context;
+ 
++    ggml_vk_upload_staged_drain(ctx);
++
+     vk_context compute_ctx = ggml_vk_get_compute_ctx(ctx);
+ 
+     if (vkev->has_event) {
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/kt_apply.comp b/ggml/src/ggml-vulkan/vulkan-shaders/kt_apply.comp
+new file mode 100644
+index 0000000..7a9ea47
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/kt_apply.comp
+@@ -0,0 +1,79 @@
++#version 450
++
++// Synchronous expert correction, step 2 of 2 (see ggml-vulkan-kt.cpp).
++// Waits in the shader for the CPU worker's answer in device-local, host-visible memory (the BAR), then swaps the
++// coarse contributions of the corrected experts for the CPU's Q4 ones:
++//     out[t] = moe_out[t] - sum_{k in mask[t]} weighted[t][k] + y[t]
++// y already carries the gates. If no answer arrives within max_polls loads the layer keeps its coarse output.
++
++#extension GL_KHR_memory_scope_semantics : require
++
++layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
++
++layout(push_constant) uniform parameter {
++    uint T;
++    uint n_embd;
++    uint n_used;
++    uint seq;
++    uint slot_words;   // word offset of the response slot in RESP
++    uint max_polls;
++    uint out_off;      // element offsets of the tensors inside their bindings
++    uint out_stride;   // elements between tokens
++    uint wt_off;
++    uint wt_estride;   // elements between experts
++    uint wt_stride;    // elements between tokens
++    uint stat_word;    // where this layer writes [polls, answered] in STAT
++} p;
++
++layout(binding = 0) buffer OUT { float data_out[]; };
++layout(binding = 1) readonly buffer WT { float data_wt[]; };
++layout(binding = 2) coherent buffer RESP { uint resp[]; };
++layout(binding = 3) buffer STAT { uint stat[]; };
++
++shared uint s_ok;
++
++// Response slot (32-bit words): 0 seq, [16, 16 + T) corrected-slot mask per token, [64, ..) y T x n_embd
++void main() {
++    const uint tid  = gl_LocalInvocationID.x;
++    const uint base = p.slot_words;
++    if (tid == 0) {
++        uint n = 0;
++        uint ok = 0;
++        while (n < p.max_polls) {
++            n++;
++            if (atomicLoad(resp[base], gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquire) == p.seq) {
++                ok = 1;
++                break;
++            }
++        }
++        s_ok = ok;
++        stat[p.stat_word]     = n;
++        stat[p.stat_word + 1] = ok;
++    }
++    barrier();
++    if (s_ok == 0) {
++        return;
++    }
++    // each invocation acquires on its own, so its loads of y see the CPU's stores
++    if (atomicLoad(resp[base], gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquire) != p.seq) {
++        return;
++    }
++    const uint n = p.T * p.n_embd;
++    for (uint i = tid; i < n; i += 256) {
++        const uint t = i / p.n_embd;
++        const uint e = i - t * p.n_embd;
++        const uint mask = resp[base + 16 + t];
++        if (mask == 0) {
++            continue;  // nothing corrected for this token; its y is not written either
++        }
++        const uint o = p.out_off + t * p.out_stride + e;
++        float acc = data_out[o];
++        for (uint k = 0; k < p.n_used; k++) {
++            if ((mask & (1u << k)) != 0) {
++                acc -= data_wt[p.wt_off + t * p.wt_stride + k * p.wt_estride + e];
++            }
++        }
++        acc += uintBitsToFloat(resp[base + 64 + i]);
++        data_out[o] = acc;
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/kt_export.comp b/ggml/src/ggml-vulkan/vulkan-shaders/kt_export.comp
+new file mode 100644
+index 0000000..38c4363
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/kt_export.comp
+@@ -0,0 +1,64 @@
++#version 450
++
++// Synchronous expert correction, step 1 of 2 (see ggml-vulkan-kt.cpp).
++// Copies one MoE layer's expert input x, chosen expert ids and gates into a host-visible request slot,
++// then publishes the request to the CPU worker. Each invocation stores the sequence number into its own
++// trailer word after a buffer fence, so the CPU sees the whole payload once all 64 trailers match.
++
++#extension GL_KHR_memory_scope_semantics : require
++
++layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
++
++layout(push_constant) uniform parameter {
++    uint T;
++    uint n_embd;
++    uint n_used;
++    uint seq;
++    uint layer;
++    uint slot_words;   // word offset of the request slot in REQ
++    uint x_off;        // element offsets of the tensors inside their bindings
++    uint x_stride;     // elements between tokens
++    uint ids_off;
++    uint ids_stride;
++    uint w_off;
++    uint w_estride;    // elements between experts
++    uint w_stride;     // elements between tokens
++} p;
++
++layout(binding = 0) readonly buffer X   { float data_x[]; };
++layout(binding = 1) readonly buffer IDS { int   data_ids[]; };
++layout(binding = 2) readonly buffer W   { float data_w[]; };
++layout(binding = 3) buffer REQ { uint req[]; };
++
++// Request slot (32-bit words):
++//   [0, 64)    trailers, one per invocation
++//   64 T, 65 layer, 66 n_used, 67 n_embd
++//   [128, ..)  expert ids T x n_used, then gates T x n_used, then x T x n_embd
++void main() {
++    const uint tid  = gl_LocalInvocationID.x;
++    const uint base = p.slot_words;
++    if (tid == 0) {
++        req[base + 64] = p.T;
++        req[base + 65] = p.layer;
++        req[base + 66] = p.n_used;
++        req[base + 67] = p.n_embd;
++    }
++    const uint nk   = p.T * p.n_used;
++    const uint ids0 = base + 128;
++    const uint gw0  = ids0 + nk;
++    const uint x0   = gw0 + nk;
++    for (uint i = tid; i < nk; i += 64) {
++        const uint t = i / p.n_used;
++        const uint k = i - t * p.n_used;
++        req[ids0 + i] = uint(data_ids[p.ids_off + t * p.ids_stride + k]);
++        req[gw0 + i]  = floatBitsToUint(data_w[p.w_off + t * p.w_stride + k * p.w_estride]);
++    }
++    const uint nx = p.T * p.n_embd;
++    for (uint i = tid; i < nx; i += 64) {
++        const uint t = i / p.n_embd;
++        const uint e = i - t * p.n_embd;
++        req[x0 + i] = floatBitsToUint(data_x[p.x_off + t * p.x_stride + e]);
++    }
++    memoryBarrierBuffer();
++    atomicStore(req[base + tid], p.seq, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelease);
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index a905b7c..d8c046e 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -1123,6 +1123,9 @@ void process_shaders() {
+     string_to_spv("count_experts", "count_experts.comp", merge_maps(base_dict, {{"A_TYPE", "uint"}, {"D_TYPE", "uint"}}));
+     string_to_spv("count_experts_subgroup", "count_experts.comp", merge_maps(base_dict, {{"A_TYPE", "uint"}, {"D_TYPE", "uint"}, {"USE_SUBGROUPS", "1"}}));
+ 
++    string_to_spv("kt_export", "kt_export.comp", {});
++    string_to_spv("kt_apply", "kt_apply.comp", {});
++
+     for (std::string dim_str : {"", "_3d"}) {
+         for (bool bda : {false, true}) {
+             std::string bda_str = bda ? "_bda" : "";
+diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
+index 7ce297e..fc797a1 100644
+--- a/src/llama-arch.cpp
++++ b/src/llama-arch.cpp
+@@ -600,6 +600,7 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
+     { LLM_TENSOR_FFN_PRE_NORM_2,                         "blk.%d.pre_ffw_norm_2" },
+     { LLM_TENSOR_FFN_GATE_SHEXP,                         "blk.%d.ffn_gate_shexp" },
+     { LLM_TENSOR_FFN_UP_SHEXP,                           "blk.%d.ffn_up_shexp" },
++    { LLM_TENSOR_FFN_GATE_UP_SHEXP,                      "blk.%d.ffn_gate_up_shexp" },
+     { LLM_TENSOR_FFN_DOWN_SHEXP,                         "blk.%d.ffn_down_shexp" },
+     { LLM_TENSOR_FFN_EXP_PROBS_B,                        "blk.%d.exp_probs_b" },
+     { LLM_TENSOR_FFN_EXP_PROBS_B_VL,                     "blk.%d.exp_probs_b_vl" },
+@@ -1050,6 +1051,7 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
+     {LLM_TENSOR_FFN_DOWN_SHEXP,             {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_FFN_GATE_SHEXP,             {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_FFN_UP_SHEXP,               {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_FFN_GATE_UP_SHEXP,          {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_ATTN_Q_A,                   {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_ATTN_Q_B,                   {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_ATTN_KV_A_MQA,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+diff --git a/src/llama-arch.h b/src/llama-arch.h
+index 9e7eb99..821e620 100644
+--- a/src/llama-arch.h
++++ b/src/llama-arch.h
+@@ -617,6 +617,7 @@ enum llm_tensor {
+     LLM_TENSOR_FFN_DOWN_SHEXP,
+     LLM_TENSOR_FFN_GATE_SHEXP,
+     LLM_TENSOR_FFN_UP_SHEXP,
++    LLM_TENSOR_FFN_GATE_UP_SHEXP,   // [gate | up] of the shared expert in one weight (qwen35moe)
+     LLM_TENSOR_FFN_DOWN_CHEXPS,
+     LLM_TENSOR_FFN_GATE_CHEXPS,
+     LLM_TENSOR_FFN_UP_CHEXPS,
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 4de6e71..5dfcc8b 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -1481,6 +1481,12 @@ struct llama_model::impl {
+     bool has_tensor_overrides;
+ 
+     std::vector<float> tensor_split_owned;
++
++    // LLAMA_KT_PREFILL: the second GGUF's file mapping and the host buffer and tensors over it
++    std::unique_ptr<llama_file> kt_hq_file;
++    std::unique_ptr<llama_mmap> kt_hq_map;
++    ggml_context_ptr            kt_hq_ctx;
++    ggml_backend_buffer_ptr     kt_hq_buf;
+ };
+ 
+ bool llama_prec_policy::apply(ggml_tensor * res, const ggml_tensor * w) const {
+@@ -2166,9 +2172,125 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+ 
+     load_tensors_hadamard();
+ 
++    load_tensors_kt_hq();
++
+     return true;
+ }
+ 
++// LLAMA_KT_PREFILL=1: map the routed experts of a second, higher-precision GGUF (LLAMA_KT_PREFILL_Q4, else LLAMA_KT_Q4)
++// as host tensors, for ubatches of at least LLAMA_KT_PREFILL_MIN tokens (default 32). The tensors point into the file
++// mapping, so nothing is copied at load: the pages are shared with any other mapping of the same file (the expert
++// correction worker of ggml-vulkan-kt reads the same experts) and read from disk on first use. Like any host-resident
++// weight, op offload copies the experts a prompt batch selects to the GPU, so prompt batches get these experts whole.
++void llama_model_base::load_tensors_kt_hq() {
++    const char * on = getenv("LLAMA_KT_PREFILL");
++    if (on == nullptr || atoi(on) == 0) {
++        return;
++    }
++    const char * path = getenv("LLAMA_KT_PREFILL_Q4");
++    if (path == nullptr || *path == '\0') {
++        path = getenv("LLAMA_KT_Q4");
++    }
++    if (path == nullptr || *path == '\0') {
++        LLAMA_LOG_WARN("%s: LLAMA_KT_PREFILL is set but neither LLAMA_KT_PREFILL_Q4 nor LLAMA_KT_Q4 names a GGUF\n", __func__);
++        return;
++    }
++    const int min_tokens = getenv("LLAMA_KT_PREFILL_MIN") ? std::max(1, atoi(getenv("LLAMA_KT_PREFILL_MIN"))) : 32;
++
++    ggml_context * meta = nullptr;
++    gguf_init_params gp = { /*.no_alloc =*/ true, /*.ctx =*/ &meta };
++    gguf_context * gg = gguf_init_from_file(path, gp);
++    if (gg == nullptr) {
++        LLAMA_LOG_WARN("%s: cannot read %s\n", __func__, path);
++        return;
++    }
++    ggml_context_ptr meta_ptr(meta);
++    const size_t data_off = gguf_get_data_offset(gg);
++
++    auto file = std::make_unique<llama_file>(path, "rb");
++    auto map  = std::make_unique<llama_mmap>(file.get(), /*prefetch =*/ 0, /*numa =*/ false);
++
++    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
++    if (cpu_dev == nullptr) {
++        gguf_free(gg);
++        throw std::runtime_error(format("%s: no CPU backend found", __func__));
++    }
++
++    ggml_init_params ip = { /*.mem_size =*/ ggml_tensor_overhead() * 3 * layers.size() + 1024, /*.mem_buffer =*/ nullptr, /*.no_alloc =*/ true };
++    ggml_context_ptr hctx(ggml_init(ip));
++
++    // first pass: match each layer's experts by name and shape
++    struct hq_layer { int il; ggml_tensor * t[3]; size_t off[3]; };
++    std::vector<hq_layer> found;
++    static const char * kinds[3] = { "gate", "up", "down" };
++    size_t max_size = 0, n_bytes = 0;
++    for (int il = 0; il < (int) layers.size(); il++) {
++        llama_layer & L = layers[il];
++        ggml_tensor * coarse[3] = { L.ffn_gate_exps, L.ffn_up_exps, L.ffn_down_exps };
++        // a coarse file may merge gate and up into ffn_gate_up_exps [n_embd, 2*n_ff, n_expert]
++        const ggml_tensor * gu = L.ffn_gate_up_exps;
++        hq_layer h = { il, {}, {} };
++        bool ok = (gu || (coarse[0] && coarse[1])) && coarse[2];
++        for (int m = 0; m < 3 && ok; m++) {
++            char name[128];
++            snprintf(name, sizeof(name), "blk.%d.ffn_%s_exps.weight", il, kinds[m]);
++            const int64_t id = gguf_find_tensor(gg, name);
++            ggml_tensor * mt = id >= 0 ? ggml_get_tensor(meta, name) : nullptr;
++            const bool same = mt != nullptr && (m < 2 && gu
++                ? mt->ne[0] == gu->ne[0] && 2*mt->ne[1] == gu->ne[1] && mt->ne[2] == gu->ne[2] && mt->ne[3] == 1
++                : ggml_are_same_shape(mt, coarse[m]));
++            ok = same;
++            if (!ok) {
++                break;
++            }
++            h.off[m] = data_off + gguf_get_tensor_offset(gg, id);
++            ok = h.off[m] + ggml_nbytes(mt) <= map->size();
++            if (!ok) {
++                break;
++            }
++            h.t[m] = ggml_dup_tensor(hctx.get(), mt);
++            ggml_format_name(h.t[m], "blk.%d.ffn_%s_exps_hq.weight", il, kinds[m]);
++        }
++        if (ok) {
++            for (int m = 0; m < 3; m++) {
++                max_size = std::max(max_size, ggml_nbytes(h.t[m]));
++                n_bytes += ggml_nbytes(h.t[m]);
++            }
++            found.push_back(h);
++        }
++    }
++    gguf_free(gg);
++    if (found.empty()) {
++        LLAMA_LOG_WARN("%s: %s has no routed experts matching this model's\n", __func__, path);
++        return;
++    }
++
++    // one host buffer over the whole mapping, flagged as weights so that op offload moves the ops of large batches to the GPU
++    ggml_backend_buffer_t buf = ggml_backend_dev_buffer_from_host_ptr(cpu_dev, map->addr(), map->size(), max_size);
++    if (buf == nullptr) {
++        throw std::runtime_error(format("%s: unable to wrap the mapping of %s in a host buffer", __func__, path));
++    }
++    ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++    for (auto & h : found) {
++        for (int m = 0; m < 3; m++) {
++            ggml_backend_tensor_alloc(buf, h.t[m], (char *) map->addr() + h.off[m]);
++        }
++        llama_layer & L = layers[h.il];
++        L.ffn_gate_exps_hq = h.t[0];
++        L.ffn_up_exps_hq   = h.t[1];
++        L.ffn_down_exps_hq = h.t[2];
++    }
++
++    pimpl->kt_hq_file = std::move(file);
++    pimpl->kt_hq_map  = std::move(map);
++    pimpl->kt_hq_ctx  = std::move(hctx);
++    pimpl->kt_hq_buf.reset(buf);
++    kt_hq_min_tokens = min_tokens;
++
++    LLAMA_LOG_INFO("%s: ubatches of %d tokens or more use the routed experts of %d layers (%d-%d) from %s, %.2f GiB mapped\n",
++            __func__, min_tokens, (int) found.size(), found.front().il, found.back().il, path, n_bytes / 1024.0 / 1024.0 / 1024.0);
++}
++
+ // read and check the prism.hadamard metadata, and record the folded weights (load_tensors_hadamard makes the tensors)
+ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
+     uint32_t hadamard_version = 0;
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 768e513..53de892 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -374,6 +374,12 @@ struct llama_layer {
+     struct ggml_tensor * ffn_up_exps_b     = nullptr;
+     struct ggml_tensor * ffn_gate_up_exps_b = nullptr;
+ 
++    // ff MoE: higher-precision copies of the routed experts, mapped from a second GGUF and kept in host memory,
++    // used instead of the experts above for prompt batches (LLAMA_KT_PREFILL, see load_tensors_kt_hq)
++    struct ggml_tensor * ffn_gate_exps_hq  = nullptr;
++    struct ggml_tensor * ffn_down_exps_hq  = nullptr;
++    struct ggml_tensor * ffn_up_exps_hq    = nullptr;
++
+     // ff MoE latent proj
+     struct ggml_tensor * ffn_latent_down = nullptr;
+     struct ggml_tensor * ffn_latent_up   = nullptr;
+@@ -399,6 +405,7 @@ struct llama_layer {
+     struct ggml_tensor * ffn_gate_shexp     = nullptr;
+     struct ggml_tensor * ffn_down_shexp     = nullptr;
+     struct ggml_tensor * ffn_up_shexp       = nullptr;
++    struct ggml_tensor * ffn_gate_up_shexp  = nullptr; // [gate | up] of the shared expert (qwen35moe, optional)
+ 
+     // ff adjugate experts (chexps)
+     struct ggml_tensor * ffn_gate_chexps     = nullptr;
+@@ -1042,6 +1049,9 @@ struct llama_model {
+ 
+     bool has_tensor_overrides() const;
+ 
++    // ubatches of at least this many tokens use the layers' *_exps_hq experts where loaded (0: never)
++    int32_t kt_hq_min_tokens = 0;
++
+     const struct ggml_tensor * get_tensor(const char * name) const;
+ 
+     // the RoPE of a layer, used by both the model graph and the K-shift
+@@ -1139,6 +1149,9 @@ struct llama_model_base : public llama_model {
+     // helper: make the prism.hadamard rotation and sign tensors for the folded weights
+     void load_tensors_hadamard();
+ 
++    // helper: map the routed experts of a second GGUF (LLAMA_KT_PREFILL) as the layers' *_exps_hq tensors
++    void load_tensors_kt_hq();
++
+     // helper: read the SWA pattern as one flag per layer, or as a period expanded by set_swa_pattern
+     void load_swa_pattern(llama_model_loader & ml, uint32_t n_pattern, bool dense_first = false);
+ 
+diff --git a/src/models/qwen35moe.cpp b/src/models/qwen35moe.cpp
+index cf6dd9e..8380fba 100644
+--- a/src/models/qwen35moe.cpp
++++ b/src/models/qwen35moe.cpp
+@@ -85,8 +85,13 @@ void llama_model_qwen35moe::load_arch_tensors(llama_model_loader & ml) {
+             layer.ssm_conv1d     = create_tensor(tn(LLM_TENSOR_SSM_CONV1D,     "weight", il), { hparams.ssm_d_conv, conv_dim }, flags);
+             layer.ssm_dt         = create_tensor(tn(LLM_TENSOR_SSM_DT,         "bias",   il), { hparams.ssm_dt_rank }, flags);
+             layer.ssm_a          = create_tensor(tn(LLM_TENSOR_SSM_A_NOSCAN,             il), { hparams.ssm_dt_rank }, flags);
+-            layer.ssm_beta       = create_tensor(tn(LLM_TENSOR_SSM_BETA,       "weight", il), { n_embd, n_v_heads }, flags);
+-            layer.ssm_alpha      = create_tensor(tn(LLM_TENSOR_SSM_ALPHA,      "weight", il), { n_embd, n_v_heads }, flags);
++            // [beta | alpha] in one weight when the file has it (as qwen35.cpp): one small product instead of two
++            const int separate_flags = flags & TENSOR_SKIP ? flags | TENSOR_NOT_REQUIRED : flags;
++            layer.ssm_beta_alpha_cat = create_tensor(tn(LLM_TENSOR_SSM_BETA_ALPHA_CAT, "weight", il), { n_embd, n_v_heads * 2 }, flags | TENSOR_NOT_REQUIRED | TENSOR_SKIP_IF_VIRTUAL);
++            if (!layer.ssm_beta_alpha_cat) {
++                layer.ssm_beta  = create_tensor(tn(LLM_TENSOR_SSM_BETA,  "weight", il), { n_embd, n_v_heads }, separate_flags);
++                layer.ssm_alpha = create_tensor(tn(LLM_TENSOR_SSM_ALPHA, "weight", il), { n_embd, n_v_heads }, separate_flags);
++            }
+             layer.ssm_norm       = create_tensor(tn(LLM_TENSOR_SSM_NORM,       "weight", il), { head_v_dim }, flags);
+             layer.ssm_out        = create_tensor(tn(LLM_TENSOR_SSM_OUT,        "weight", il), { value_dim, n_embd }, flags);
+         }
+@@ -98,8 +103,13 @@ void llama_model_qwen35moe::load_arch_tensors(llama_model_loader & ml) {
+ 
+         // Shared experts
+         layer.ffn_gate_inp_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP_SHEXP, "weight", il), { n_embd }, flags);
+-        layer.ffn_gate_shexp     = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP,     "weight", il), { n_embd, n_ff_shexp }, flags);
+-        layer.ffn_up_shexp       = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,       "weight", il), { n_embd, n_ff_shexp }, flags);
++        // [gate | up] in one weight when the file has it (tools/gguf_fuse_gate_up.py)
++        layer.ffn_gate_up_shexp  = create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_SHEXP,  "weight", il), { n_embd, n_ff_shexp * 2 }, flags | TENSOR_NOT_REQUIRED);
++        if (!layer.ffn_gate_up_shexp) {
++            const int separate_flags = flags & TENSOR_SKIP ? flags | TENSOR_NOT_REQUIRED : flags;
++            layer.ffn_gate_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP, "weight", il), { n_embd, n_ff_shexp }, separate_flags);
++            layer.ffn_up_shexp   = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,   "weight", il), { n_embd, n_ff_shexp }, separate_flags);
++        }
+         layer.ffn_down_shexp     = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP,     "weight", il), { n_ff_shexp, n_embd }, flags);
+     };
+ 
+@@ -364,17 +374,28 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
+     ggml_tensor * qkv_mixed = qkvz.first;
+     ggml_tensor * z         = qkvz.second;
+ 
+-    ggml_tensor * beta = build_lora_mm(model.layers[il].ssm_beta, cur);
+-    beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs);
++    ggml_tensor * beta  = nullptr;
++    ggml_tensor * alpha = nullptr;
++    if (model.layers[il].ssm_beta_alpha_cat) {
++        // [beta | alpha] in one product (as qwen35.cpp)
++        ggml_tensor * ba = build_lora_mm(model.layers[il].ssm_beta_alpha_cat, cur);
++        cb(ba, "beta_alpha", il);
++        beta  = ggml_view_4d(ctx0, ba, 1, num_v_heads, n_seq_tokens, n_seqs,
++                ggml_element_size(ba), ba->nb[1], ba->nb[1] * n_seq_tokens, 0);
++        alpha = ggml_view_3d(ctx0, ba, num_v_heads, n_seq_tokens, n_seqs,
++                ba->nb[1], ba->nb[1] * n_seq_tokens, ggml_row_size(ba->type, num_v_heads));
++    } else {
++        beta = build_lora_mm(model.layers[il].ssm_beta, cur);
++        beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs);
++        alpha = build_lora_mm(model.layers[il].ssm_alpha, cur);
++        alpha = ggml_reshape_3d(ctx0, alpha, num_v_heads, n_seq_tokens, n_seqs);
++    }
+     cb(beta, "beta", il);
++    cb(alpha, "alpha", il);
+ 
+     beta = ggml_sigmoid(ctx0, beta);
+     cb(beta, "beta_sigmoid", il);
+ 
+-    ggml_tensor * alpha = build_lora_mm(model.layers[il].ssm_alpha, cur);
+-    alpha = ggml_reshape_3d(ctx0, alpha, num_v_heads, n_seq_tokens, n_seqs);
+-    cb(alpha, "alpha", il);
+-
+     ggml_tensor * alpha_biased   = ggml_add(ctx0, alpha, model.layers[il].ssm_dt);
+     ggml_tensor * alpha_softplus = ggml_softplus(ctx0, alpha_biased);
+     cb(alpha_softplus, "a_softplus", il);
+@@ -468,29 +489,46 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_ffn(ggml_tensor * cur, c
+     // Check if this is an MoE layer
+     GGML_ASSERT(model.layers[il].ffn_gate_inp != nullptr);
+ 
++    // prompt batches use the higher-precision experts mapped from a second GGUF, when loaded (LLAMA_KT_PREFILL)
++    const llama_layer & L = model.layers[il];
++    const bool hq = model.kt_hq_min_tokens > 0 && n_tokens >= model.kt_hq_min_tokens && L.ffn_up_exps_hq != nullptr;
++
+     ggml_tensor * moe_out =
+         build_moe_ffn(cur,
+-            model.layers[il].ffn_gate_inp,
+-            model.layers[il].ffn_up_exps,
+-            model.layers[il].ffn_gate_exps,
+-            model.layers[il].ffn_down_exps,
++            L.ffn_gate_inp,
++            hq ? L.ffn_up_exps_hq   : L.ffn_up_exps,
++            hq ? L.ffn_gate_exps_hq : L.ffn_gate_exps,
++            hq ? L.ffn_down_exps_hq : L.ffn_down_exps,
+             nullptr,
+             n_expert, n_expert_used,
+             LLM_FFN_SILU, true,
+             hparams.expert_weights_scale,
+             LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
+-            nullptr, model.layers[il].ffn_gate_up_exps);
++            nullptr, hq ? nullptr : L.ffn_gate_up_exps);  // the Q4 prompt experts are separate gate and up tensors
+     cb(moe_out, "ffn_moe_out", il);
+ 
+     // Add shared experts if present - following Qwen3Next reference implementation
+-    if (model.layers[il].ffn_up_shexp != nullptr) {
+-        ggml_tensor * ffn_shexp =
+-            build_ffn(cur,
+-                model.layers[il].ffn_up_shexp, NULL,
+-                model.layers[il].ffn_gate_shexp, NULL,
+-                model.layers[il].ffn_down_shexp, NULL,
+-                NULL,
+-                LLM_FFN_SILU, LLM_FFN_PAR, il);
++    if (model.layers[il].ffn_up_shexp != nullptr || model.layers[il].ffn_gate_up_shexp != nullptr) {
++        ggml_tensor * ffn_shexp = nullptr;
++        if (model.layers[il].ffn_gate_up_shexp) {
++            // [gate | up] in one product, then SwiGLU over its two halves and the down projection, as build_ffn does
++            ggml_tensor * gu = build_lora_mm(model.layers[il].ffn_gate_up_shexp, cur);
++            cb(gu, "ffn_shexp_gate_up", il);
++            const int64_t n_ff_sh = gu->ne[0] / 2;
++            ggml_tensor * g = ggml_view_2d(ctx0, gu, n_ff_sh, gu->ne[1], gu->nb[1], 0);
++            ggml_tensor * u = ggml_view_2d(ctx0, gu, n_ff_sh, gu->ne[1], gu->nb[1], n_ff_sh * gu->nb[0]);
++            ggml_tensor * act = ggml_swiglu_split(ctx0, g, u);
++            cb(act, "ffn_shexp_swiglu", il);
++            ffn_shexp = build_lora_mm(model.layers[il].ffn_down_shexp, act);
++        } else {
++            ffn_shexp =
++                build_ffn(cur,
++                    model.layers[il].ffn_up_shexp, NULL,
++                    model.layers[il].ffn_gate_shexp, NULL,
++                    model.layers[il].ffn_down_shexp, NULL,
++                    NULL,
++                    LLM_FFN_SILU, LLM_FFN_PAR, il);
++        }
+         cb(ffn_shexp, "ffn_shexp", il);
+ 
+         // Apply shared expert gating as in the reference implementation
+diff --git a/src/models/qwen3moe.cpp b/src/models/qwen3moe.cpp
+index 53e2304..88b2d85 100644
+--- a/src/models/qwen3moe.cpp
++++ b/src/models/qwen3moe.cpp
+@@ -49,9 +49,9 @@ void llama_model_qwen3moe::load_arch_tensors(llama_model_loader &) {
+         // MoE branch
+         const int64_t n_ff_exp = hparams.n_ff_exp() ? hparams.n_ff_exp() : n_ff / n_expert_used;
+ 
+-        layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i), {  n_embd, n_ff_exp, n_expert}, 0);
+         layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff_exp,   n_embd, n_expert}, 0);
+-        layer.ffn_up_exps   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {  n_embd, n_ff_exp, n_expert}, 0);
++        // gate and up, or both in one ffn_gate_up_exps tensor (tools/gguf_fuse_gate_up.py)
++        create_tensor_gate_up_exps(layer, i, n_embd, n_ff_exp, n_expert, 0);
+     }
+ }
+ 
+@@ -125,18 +125,23 @@ llama_model_qwen3moe::graph::graph(const llm_graph_params & params) : llm_graph_
+                 LLM_NORM_RMS, il);
+         cb(cur, "ffn_norm", il);
+ 
++        // prompt batches use the higher-precision experts mapped from a second GGUF, when loaded (LLAMA_KT_PREFILL)
++        const llama_layer & L = model.layers[il];
++        const bool hq = model.kt_hq_min_tokens > 0 && n_tokens >= model.kt_hq_min_tokens && L.ffn_up_exps_hq != nullptr;
++
+         ggml_tensor * moe_out =
+             build_moe_ffn(cur,
+-                    model.layers[il].ffn_gate_inp,
+-                    model.layers[il].ffn_up_exps,
+-                    model.layers[il].ffn_gate_exps,
+-                    model.layers[il].ffn_down_exps,
++                    L.ffn_gate_inp,
++                    hq ? L.ffn_up_exps_hq   : L.ffn_up_exps,
++                    hq ? L.ffn_gate_exps_hq : L.ffn_gate_exps,
++                    hq ? L.ffn_down_exps_hq : L.ffn_down_exps,
+                     nullptr,
+                     n_expert, n_expert_used,
+                     LLM_FFN_SILU, true,
+                     hparams.expert_weights_scale,
+                     LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX,
+-                    il);
++                    il,
++                    nullptr, hq ? nullptr : L.ffn_gate_up_exps);  // the Q4 prompt experts are separate gate and up tensors
+         cb(moe_out, "ffn_moe_out", il);
+         cur = moe_out;
+ 

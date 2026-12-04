@@ -164,6 +164,7 @@ The server speaks the OpenAI API at `http://127.0.0.1:8080/v1`, so most chat app
 | `run-kt-server.ps1` | Starts llama-server with the corrections |
 | `launcher\` | Source of `LLM Server.exe`, the start/stop window |
 | `prototype\llama-kt.patch` | The llama.cpp changes, against commit [33aeb17](https://github.com/ggml-org/llama.cpp/commit/33aeb17f85869279e3821f746bc645357139bc2c). `test-backend-ops-perf.patch` adds benchmark cases only |
+| `prototype\llama-kt-qwen4.patch` | The same changes ported to commit [7a7142b](https://github.com/ggml-org/llama.cpp/commit/7a7142b20f012d06e9a351e3ab0bc9b6553b9475) (4 Dec 2026), which runs Qwen4-35B-A3B (tested with Qwen4 only). No exact-Q4 prompts for Qwen4 yet; see LAB-NOTES, "Qwen4-35B-A3B" |
 | `tools\` | Python helpers: GGUF inspection and editing, the MMLU-Pro runner, calibration text |
 | `test-kt-server.ps1`, `run-kt-speed.ps1`, `run-kt-quality.ps1`, `run-mmlu-pro.ps1` | Speed, quality (KL) and MMLU-Pro measurements |
 | `*.cs`, `KillTests.csproj`, `run-*.ps1` | The research harness used to test the idea before building it (GPU polling, memory bandwidth, the lag emulator) |
