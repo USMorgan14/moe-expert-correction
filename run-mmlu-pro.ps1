@@ -32,6 +32,7 @@ param(
     [int]$CpuMoe = 4,
     [int]$Q4CpuMoe = 26,
     [int]$KtThreads = 7,
+    [string]$Device = 'auto',   # see kt-device.ps1
     [string]$Data = 'E:\llama.cpp-killtests\bench-data\mmlu-pro\test.json',
     [string]$Bin = 'E:\llama.cpp-killtests\build-vulkan\bin',
     [string]$Coarse = 'D:\llm-models\unsloth\Qwen3.5-35B-A3B-GGUF\Qwen3.5-35B-A3B-UD-IQ2_XXS.gguf',
@@ -49,6 +50,8 @@ $Out = (Resolve-Path $Out).Path
 $bench = Join-Path $here 'tools\mmlu_pro_bench.py'
 $server = Join-Path $Bin 'llama-server.exe'
 foreach ($p in $server, $Coarse, $Q4, $Data, $bench) { if (-not (Test-Path $p)) { throw "Not found: $p" } }
+. (Join-Path $here 'kt-device.ps1')
+$Device = Resolve-KtDevice $Bin $Device
 if (Get-Process -Name 'LM Studio', 'llama-server', 'llama-bench' -ErrorAction SilentlyContinue) { throw 'Close LM Studio and other llama.cpp processes first' }
 
 $sel = Join-Path $Out 'selection.json'
@@ -79,7 +82,7 @@ foreach ($cfg in $Configs.Split(',') | ForEach-Object { $_.Trim() } | Where-Obje
         }
     }
     elseif ($cfg -ne 'coarse') { throw "Unknown configuration '$cfg' (want q4km, coarse, rN or rNx)" }
-    $srvArgs = @('-m', "`"$model`"", '-dev', 'Vulkan0', '-ngl', '99', '--n-cpu-moe', "$ncmoe", '-lm', 'dio', '-c', "$Context", '-np', '1',
+    $srvArgs = @('-m', "`"$model`"", '-dev', $Device, '-ngl', '99', '--n-cpu-moe', "$ncmoe", '-lm', 'dio', '-c', "$Context", '-np', '1',
                  '-fa', 'on', '-ub', "$ub", '-b', '2048', '--port', "$Port", '--host', '127.0.0.1', '--reasoning', 'off',
                  '--no-cache-prompt', '--no-webui', '--cpu-mask', '0xAAAA', '--cpu-strict', '1')
     $log = Join-Path $Out "$cfg-server"

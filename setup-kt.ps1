@@ -42,6 +42,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
+. (Join-Path $here 'kt-device.ps1')   # Resolve-KtDevice: GPUs by name, since Windows can renumber them
 if (-not $InstallDir) { $InstallDir = Join-Path $here 'kt-install' }
 New-Item -ItemType Directory -Force $InstallDir | Out-Null
 $InstallDir = (Resolve-Path $InstallDir).Path
@@ -370,7 +371,7 @@ function Invoke-Derive {
         foreach ($n in @($q4cpu, $P.Layers) | Select-Object -Unique) {
             Write-Step "derive 2/5: importance matrix from Q4_K_M, $n layers' experts on the CPU (5-20 minutes)"
             $code = Invoke-Logged (Join-Path $Bin 'llama-imatrix.exe') @('-m', "`"$Q4`"", '-f', "`"$calib`"", '-o', "`"$imat`"", '-c', '512', '-b', '512', '-ub', '512',
-                '-dev', $gpu.id, '-ngl', '99', '--n-cpu-moe', "$n", '-fa', 'on', '--chunks', '100', '--no-ppl') (Join-Path $Work 'imatrix')
+                '-dev', (Resolve-KtDevice $Bin $gpu.name), '-ngl', '99', '--n-cpu-moe', "$n", '-fa', 'on', '--chunks', '100', '--no-ppl') (Join-Path $Work 'imatrix')
             if (Test-Path $imat) { break }
             Write-Warning "llama-imatrix failed with $n CPU layers (exit $code)"
         }
@@ -421,7 +422,7 @@ function Measure-Server([int]$cpuMoe, [int]$r) {
     Get-Process llama-server -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.Id -Force; $_.WaitForExit(30000) | Out-Null }
     $cpu = $state.cpu
     $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$here\run-kt-server.ps1`"", '-Bin', "`"$Bin`"", '-Model', "`"$Merged`"", '-Q4', "`"$Q4`"",
-           '-CpuMoe', "$cpuMoe", '-R', "$r", '-Threads', "$($cpu.ktThreads)", '-Context', "$Context", '-Port', '8091', '-Device', $state.gpu.id)
+           '-CpuMoe', "$cpuMoe", '-R', "$r", '-Threads', "$($cpu.ktThreads)", '-Context', "$Context", '-Port', '8091', '-Device', "`"$($state.gpu.name)`"")
     if ($cpu.cpuMask) { $a += @('-CpuMask', $cpu.cpuMask) } else { $a += '-NoMask' }
     $log = Join-Path $InstallDir "tune-$Model-c$cpuMoe-r$r"
     $p = Start-Process powershell -ArgumentList $a -WindowStyle Hidden -PassThru -RedirectStandardOutput "$log.out" -RedirectStandardError "$log.err"
@@ -478,7 +479,7 @@ function Invoke-Tune {
 function Invoke-Configure {
     $t = $state.(Get-StageKey 'tune'); $cpu = $state.cpu
     if (-not $t) { throw 'configure: run the tune stage first' }
-    $cfg = [ordered]@{ Bin = $Bin; Model = $Merged; Q4 = $Q4; Device = $state.gpu.id; CpuMoe = $t.cpuMoe; R = $t.r; Threads = $cpu.ktThreads; Context = $t.context
+    $cfg = [ordered]@{ Bin = $Bin; Model = $Merged; Q4 = $Q4; Device = $state.gpu.name; CpuMoe = $t.cpuMoe; R = $t.r; Threads = $cpu.ktThreads; Context = $t.context
                        CpuMask = $(if ($cpu.cpuMask) { $cpu.cpuMask } else { '0x0' }); NoMask = (-not $cpu.cpuMask) }
     if ($P.Think -eq 'never') { $cfg.NoThinking = $true }   # Instruct-2507 has no thinking mode
     # kt-config-<model>.json for this model (run-kt-server.ps1 -Config), and kt-config.json, the launcher's default: the last configured

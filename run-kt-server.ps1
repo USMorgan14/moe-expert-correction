@@ -50,7 +50,7 @@ param(
     [int]$ExactMin = 256,
     [int]$Port = 8080,
     [switch]$NoMask,
-    [string]$Device = 'Vulkan0',   # the discrete GPU (llama-server --list-devices)
+    [string]$Device = 'auto',   # auto: the discrete GPU with the most memory; or part of its name (B580), or Vulkan0 etc. (kt-device.ps1)
     [string]$CpuMask = '0xAAAA',   # llama.cpp's own threads: each core's second logical processor (setup-kt.ps1 works it out)
     [double]$GateMin = 0,   # > 0: correct the 3rd+ experts only if their gate is at least this (0.15: ~2.2 experts, KL between r = 2 and 3)
     [switch]$NoThinking,   # start with --reasoning off: no thinking block, whatever the client asks (Bionic cannot send 'none')
@@ -77,6 +77,8 @@ if (Test-Path $cfgPath) {
 }
 foreach ($p in (Join-Path $Bin 'llama-server.exe'), $Model, $Q4) { if (-not (Test-Path $p)) { throw "Not found: $p" } }
 if (Get-Process -Name 'LM Studio' -ErrorAction SilentlyContinue) { throw "Close LM Studio first: it holds VRAM" }
+. (Join-Path $PSScriptRoot 'kt-device.ps1')
+$Device = Resolve-KtDevice $Bin $Device   # by name, not position: Windows can renumber the GPUs
 if ($R -gt 0 -and $Threads -gt 7 -and -not $NoMask) {
     Write-Warning "-Threads $Threads puts a worker thread on llama.cpp's main thread's logical processor; decode fell to 21 tokens/s with 8"
 }

@@ -23,7 +23,7 @@ param(
     [string]$Bin = 'E:\llama.cpp-killtests\build-vulkan\bin',
     [string]$Model = 'D:\llm-models\unsloth\Qwen3.5-35B-A3B-GGUF\Qwen3.5-35B-A3B-UD-IQ2_XXS.gguf',
     [string]$Q4 = 'D:\llm-models\unsloth\Qwen3.5-35B-A3B-GGUF\Qwen3.5-35B-A3B-Q4_K_M.gguf',
-    [string]$Device = 'Vulkan0',
+    [string]$Device = 'auto',   # see kt-device.ps1
     [int]$NCpuMoe = 8,
     [int]$Gen = 128,
     [int]$Reps = 3,
@@ -39,6 +39,8 @@ New-Item -ItemType Directory -Force $Out | Out-Null
 $Out = (Resolve-Path $Out).Path
 $bench = Join-Path $Bin 'llama-bench.exe'
 foreach ($p in $bench, $Model, $Q4) { if (-not (Test-Path $p)) { throw "Not found: $p" } }
+. (Join-Path $here 'kt-device.ps1')
+$Device = Resolve-KtDevice $Bin $Device
 if (Get-Process -Name 'LM Studio', 'llama-server', 'llama-bench' -ErrorAction SilentlyContinue) { throw "Close LM Studio and other llama.cpp processes first" }
 
 $ktVars = 'LLAMA_KT_Q4', 'LLAMA_KT_R', 'LLAMA_KT_THREADS', 'LLAMA_KT_DRY', 'LLAMA_KT_LAYERS', 'LLAMA_KT_PREFETCH', 'LLAMA_KT_AFFINITY', 'LLAMA_KT_PREDICT', 'LLAMA_KT_FAST_DOWN'
