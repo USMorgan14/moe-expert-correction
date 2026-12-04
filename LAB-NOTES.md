@@ -794,6 +794,40 @@ Server at 64K context, 300 tokens after a short prompt and after a 55,840-token 
 - **Stop** ends the script's process tree and any other `llama-server` started from `E:\llama.cpp-killtests`, such as a benchmark's. Closing the window while a server runs asks whether to stop it.
 - **Build:** `launcher\build-launcher.ps1` compiles `launcher\LlmServerApp.cs` with the C# compiler that ships with Windows; a copy of both sits in `E:\llama.cpp-killtests\launcher-src`. Close the window before rebuilding: the running exe cannot be replaced.
 
+### Qwen4-35B-A3B, 4 Dec
+
+Qwen4-35B-A3B (`qwen4exp`) keeps Qwen3.5's expert layout: 256 experts of 512, top 8 plus a shared expert, separate `ffn_{gate,up,down}_exps` tensors. New are 4-stream hyper-connections (`dsv4_hc` ops) around every block, a 3:1 mix of Gated DeltaNet and attention layers over 40 blocks (plus one MTP block), and an 11.52 GB per-layer token embedding (`per_layer_token_embd`, IQ4_NL) that is only looked up, so it stays in RAM (`-ot per_layer_token_embd=CPU`).
+
+**Build.** `E:\llama.cpp-qwen4` is a worktree of `E:\llama.cpp-killtests` on branch `kt-qwen4`, at upstream master 7a7142b (4 Dec), with `llama-kt.patch` ported by hand: the hooks also accept `hc_mixed` as the expert input (it appears twice per layer, attention then FFN; the later one is taken), the IQ2 `mul_mat_vec_id` pipelines moved, and `qwen35moe.cpp` follows upstream's merged beta/alpha and gate/up shared-expert tensors. The exact-Q4 prompt path is not ported to `qwen4exp.cpp`. `test-backend-ops` passes every op on the B580; the only unsupported cases are hyper-connection counts other than 4 and fp8 caches.
+
+**Files** (`D:\llm-models\unsloth\Qwen4-35B-A3B-GGUF`): UD-IQ2_XXS (11.88 GB + the 11.52 GB embedding part) and part 1 of UD-Q4_K_M (23.66 GB). Its part 2 is byte-identical to the IQ2 file's (same SHA-256), so it is a hard link. The correction reads the Q4 experts from part 1 alone.
+
+**Speed and memory**, server at 32K context, q8_0 cache, 4 CPU layers (llama-bench, short context: 60.4 tokens/s at 4 CPU layers, 50.2 at 8):
+
+| | Decode | Prompt | GPU | Server RAM |
+| --- | --- | --- | --- | --- |
+| UD-IQ2_XXS, r = 0 | 57.8 | | 10,512 MB, 89 MB spilled | 11 GB |
+| UD-IQ2_XXS, r = 3 | 36.8 (23.6 on the first request) | 51 | same | 23.8 GB, 0.1 GB free |
+
+- **RAM is the limit on 32 GB.** The embedding (11.5 GB) and the Q4 experts (18.8 GB) together leave nothing for other programs. The first request is slow while the embedding pages in.
+- No correction timed out; 4 arrived late at start-up. Answers were correct (riddle, Fibonacci).
+
+**KL against UD-Q4_K_M** (`E:\llama.cpp-qwen4\kl`: three of the corpus documents, 13 chunks of 512 tokens, `-ub 1`, reference perplexity 3.655):
+
+| | Mean KL | Median | 99% | Top-1 | Perplexity |
+| --- | --- | --- | --- | --- | --- |
+| UD-IQ2_XXS, r = 0 | 0.128 | 0.034 | 1.25 | 87.3% | 3.737 |
+| UD-IQ2_XXS, r = 3 | 0.082 | 0.019 | 0.75 | 90.0% | 3.629 |
+| UD-IQ2_XXS, r = 8 | 0.063 | 0.015 | 0.55 | 90.6% | 3.588 |
+| hybrid, r = 0 (8 CPU layers) | 0.142 | 0.033 | 1.34 | 87.2% | 3.835 |
+| hybrid, r = 3 (8 CPU layers) | 0.071 | 0.014 | 0.74 | 90.2% | 3.703 |
+
+- **r = 3 cuts KL by 36%, against 68% on Qwen3.5,** and Qwen4 starts twice as far from its reference. Correcting all 8 experts still leaves 0.063: the floor comes from what corrections do not touch, the 4 CPU layers' experts and the non-expert weights. The IQ2 file keeps attention input and the hyper-connection weights at Q4_K (Q8_0 in Q4_K_M), `ssm_out` and the attention projections at Q6_K (Q8_0), the output at Q5_K (Q8_0) and the token embedding at IQ4_NL (Q5_K).
+- **r = 3 gets about 70% of what r = 8 does**, at 180 against 429 us per layer on the CPU. Prediction covered 60% of the corrected experts.
+- **The hybrid file** (`hybrid\Qwen4-35B-A3B-KT-hybrid-*.gguf`, 12.71 GB) takes all 196 non-expert tensors that differ from UD-Q4_K_M (+0.85 GB) and keeps the IQ2 experts. It needs 8 CPU layers to fit (10,401 MB, 41 MB spilled). At r = 3 it lowers KL by 13% (0.071) and decodes at 34.0 tokens/s (23.0 on the first request, prompt 37), with 26.1 GB of server RAM and 0.3 GB free. Uncorrected it is worse than the plain file: the Q4 non-expert weights only pay off together with corrections.
+- The hybrid KL runs ran with a forgotten test server holding the GPU, so they took 20-26 minutes instead of 3-5, and 24 of 210,000 corrections timed out. The KL values stand; their timings do not.
+- **Next, with more RAM:** storing Q4 experts in the hybrid's 8 CPU layers would remove the uncorrected layers, for about 2 GB more RAM, which 32 GB does not have while the server runs.
+
 ## Not covered yet
 
 - **All 40 layers corrected:** the prototype covers 36 by default and 38 at `-CpuMoe 2`, because the rest of the coarse tier does not fit in VRAM at 32K context. The early layers matter most (layers 2-3 alone cut KL by 11%), so the last CPU layers are worth winning back: the display on the integrated GPU might free the room.
