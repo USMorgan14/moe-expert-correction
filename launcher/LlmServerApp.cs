@@ -34,6 +34,8 @@ class ModelChoice
     public string Name;
     public string Config;     // -Config file, or null for the script's default model (Qwen3.5-35B-A3B)
     public bool CanThink;     // offer "Turn off thinking"
+    public bool CanExact = true;   // offer "Exact prompts" (Qwen4 has no exact-Q4 prompt path yet)
+    public string Bin;        // the settings file's llama.cpp build, when it is not this folder's (Qwen4)
     public override string ToString() { return Name; }
 }
 
@@ -125,6 +127,8 @@ class MainForm : Form
         model.Items.Add(new ModelChoice { Name = "Qwen3.5-35B-A3B (everyday)", Config = null, CanThink = true });
         AddModel("Qwen3-30B-A3B Instruct 2507", "kt-config-qwen3-instruct.json", false);
         AddModel("Qwen3-30B-A3B Thinking 2507", "kt-config-qwen3-thinking.json", false);
+        AddModel("Qwen4-35B-A3B", "kt-config-qwen4.json", true, false);
+        AddModel("Qwen4-35B-A3B hybrid (better answers, ~8% slower)", "kt-config-qwen4-hybrid.json", true, false);
         model.SelectedIndexChanged += delegate { UpdateThinkBox(); };
         exact.CheckedChanged += delegate { exactMin.Enabled = exact.Checked && startBtn.Enabled; };
         web.Enabled = File.Exists(McpPath);
@@ -156,10 +160,18 @@ class MainForm : Form
         Controls.Add(new Label { Left = x, Top = y, AutoSize = true, Text = text });
     }
 
-    void AddModel(string name, string file, bool canThink)
+    void AddModel(string name, string file, bool canThink, bool canExact = true)
     {
         string path = Path.Combine(dir, file);
-        if (File.Exists(path)) model.Items.Add(new ModelChoice { Name = name, Config = path, CanThink = canThink });
+        if (!File.Exists(path)) return;
+        string bin = null;
+        try
+        {
+            var mt = System.Text.RegularExpressions.Regex.Match(File.ReadAllText(path), @"""Bin""\s*:\s*""((?:[^""\\]|\\.)*)""");
+            if (mt.Success) bin = mt.Groups[1].Value.Replace("\\\\", "\\");
+        }
+        catch { }
+        model.Items.Add(new ModelChoice { Name = name, Config = path, CanThink = canThink, CanExact = canExact, Bin = bin });
     }
 
     void UpdateThinkBox()
@@ -167,6 +179,20 @@ class MainForm : Form
         var m = model.SelectedItem as ModelChoice;
         noThink.Enabled = m != null && m.CanThink && startBtn.Enabled;
         if (m != null && !m.CanThink) noThink.Checked = false;
+        bool ex = m == null || m.CanExact;
+        exact.Enabled = ex && startBtn.Enabled;
+        exactMin.Enabled = ex && exact.Checked && startBtn.Enabled;
+    }
+
+    // folders whose llama-server processes are this window's: its own, and any model's separate build
+    IEnumerable<string> ServerDirs()
+    {
+        yield return dir;
+        foreach (var o in model.Items)
+        {
+            var m = o as ModelChoice;
+            if (m != null && !string.IsNullOrEmpty(m.Bin)) yield return m.Bin;
+        }
     }
 
     // ---- server state ----
@@ -195,7 +221,12 @@ class MainForm : Form
         foreach (var p in Process.GetProcessesByName("llama-server"))
         {
             bool mine = false;
-            try { mine = p.MainModule.FileName.StartsWith(dir, StringComparison.OrdinalIgnoreCase); } catch { }
+            try
+            {
+                string f = p.MainModule.FileName;
+                foreach (var d in ServerDirs()) if (f.StartsWith(d, StringComparison.OrdinalIgnoreCase)) { mine = true; break; }
+            }
+            catch { }
             if (mine) list.Add(p); else p.Dispose();
         }
         return list;
@@ -299,7 +330,7 @@ class MainForm : Form
         a.Append(" -Context ").Append(context);
         a.Append(" -CacheType ").Append(cacheType);
         a.Append(" -Port ").Append(port.Value);
-        if (exact.Checked) a.Append(" -ExactPrompt -ExactMin ").Append(exactMin.Value);
+        if (exact.Checked && m.CanExact) a.Append(" -ExactPrompt -ExactMin ").Append(exactMin.Value);
         if (noThink.Checked && m.CanThink) a.Append(" -NoThinking");
         if (web.Checked && File.Exists(McpPath)) a.Append(" -McpConfig \"").Append(McpPath).Append('"');
 

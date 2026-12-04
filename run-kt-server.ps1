@@ -57,6 +57,9 @@ param(
     [string]$McpConfig = '',   # MCP servers for the model's tools, e.g. E:\llama.cpp-killtests\mcp-search.json (DuckDuckGo search)
     [string]$Config = '',   # settings file; default kt-config.json beside this script (setup-kt.ps1 -Model writes kt-config-<model>.json)
     [string]$CacheType = 'f16',   # KV cache type; q8_0 halves it (Qwen3-30B-A3B: 3 GB at 32K in f16, all 48 layers attend)
+    [string]$TensorOverride = '',   # llama-server -ot, e.g. 'per_layer_token_embd=CPU' (Qwen4's 11.5 GB embedding stays in RAM)
+    [string]$LoadMode = 'dio',   # -lm: dio reads the file once; mmap lets Windows drop unused pages when RAM is short (Qwen4)
+    [switch]$NoExact,   # the model has no exact-Q4 prompt path (Qwen4): -ExactPrompt is ignored
     [string]$Bin = 'E:\llama.cpp-killtests\build-vulkan\bin',
     [string]$Model = 'D:\llm-models\killtests\Qwen3.5-35B-A3B-UD-IQ2_XXS-Q2_K-downs-merged.gguf',
     [string]$Q4 = 'D:\llm-models\unsloth\Qwen3.5-35B-A3B-GGUF\Qwen3.5-35B-A3B-Q4_K_M.gguf'
@@ -96,6 +99,10 @@ if ($R -gt 0) {
 } else {
     Remove-Item Env:LLAMA_KT_Q4 -ErrorAction SilentlyContinue
 }
+if ($ExactPrompt -and $NoExact) {
+    Write-Warning 'This model has no exact-Q4 prompt path; prompts use the corrected 2-bit experts'
+    $ExactPrompt = $false
+}
 if ($ExactPrompt) {
     if (-not $PSBoundParameters.ContainsKey('Ubatch')) { $Ubatch = 2048 }
     if ($Ubatch -lt $ExactMin) { throw "-ExactPrompt needs -Ubatch of at least -ExactMin ($ExactMin)" }
@@ -105,7 +112,7 @@ if ($ExactPrompt) {
 } else {
     foreach ($v in 'LLAMA_KT_PREFILL', 'LLAMA_KT_PREFILL_Q4', 'LLAMA_KT_PREFILL_MIN') { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }
 }
-$srvArgs = @('-m', $Model, '-dev', $Device, '-ngl', '99', '--n-cpu-moe', "$CpuMoe", '-lm', 'dio',
+$srvArgs = @('-m', $Model, '-dev', $Device, '-ngl', '99', '--n-cpu-moe', "$CpuMoe", '-lm', $LoadMode,
           '-c', "$Context", '-np', "$Parallel", '-fa', 'on', '-ub', "$Ubatch", '-b', "$([math]::Max(2048, $Ubatch))",
           '--port', "$Port", '--host', '127.0.0.1')
 # One slot gets the whole context and its own cache. With several slots llama-server shares one cache between them,
@@ -114,6 +121,7 @@ $srvArgs = @('-m', $Model, '-dev', $Device, '-ngl', '99', '--n-cpu-moe', "$CpuMo
 if (-not $NoMask) { $srvArgs += @('--cpu-mask', $CpuMask, '--cpu-strict', '1') }  # llama.cpp's threads on each core's 2nd logical CPU
 if ($NoThinking) { $srvArgs += @('--reasoning', 'off') }
 if ($CacheType -ne 'f16') { $srvArgs += @('-ctk', $CacheType, '-ctv', $CacheType) }
+if ($TensorOverride) { $srvArgs += @('-ot', $TensorOverride) }
 if ($McpConfig) {
     if (-not (Test-Path $McpConfig)) { throw "Not found: $McpConfig" }
     $srvArgs += @('--mcp-servers-config', $McpConfig)   # tools reach the web; llama-server then allows only localhost pages
