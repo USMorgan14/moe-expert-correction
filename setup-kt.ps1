@@ -1,19 +1,21 @@
 <#
 .SYNOPSIS
-Sets up the corrected Qwen3.5-35B-A3B (or Qwen3-30B-A3B-2507, -Model) server on another Windows PC: checks, llama.cpp source, build, models, the
-corrected 2-bit file, tuning for this machine, and the launcher's config.
+Sets up the corrected Qwen3.5-35B-A3B (or Qwen3-30B-A3B-2507 or Qwen4-35B-A3B, -Model) server on another Windows PC: checks, llama.cpp
+source, build, models, the corrected 2-bit file, tuning for this machine, and the launcher's config.
 
 .DESCRIPTION
 Stages, run in order (-Stages picks some; a stage that already finished is skipped unless -Force):
   check      Windows x64, an AVX2 CPU and its core layout, RAM, disk space, Visual Studio Build Tools (C++),
              the Vulkan SDK, git, and Python 3 with numpy
-  source     llama.cpp at the prototype's base commit (-LlamaRepo, a URL or a local clone), plus prototype\llama-kt.patch
+  source     llama.cpp at the prototype's base commit (-LlamaRepo, a URL or a local clone), plus prototype\llama-kt.patch;
+             Qwen4 needs a newer llama.cpp, so the qwen4 models get their own copy (7a7142b, prototype\llama-kt-qwen4.patch)
   build      llama-server, llama-bench, llama-imatrix and llama-quantize (build-llama.ps1), then lists the Vulkan GPUs
-  models     the model's two Unsloth GGUFs in -ModelDir (download-models.ps1; 32.7 GB for qwen35, 28.9 GB for a Qwen3-30B
-             model; from Hugging Face, resumable)
+  models     the model's Unsloth GGUFs in -ModelDir (download-models.ps1; 32.7 GB for qwen35, 28.9 GB for a Qwen3-30B
+             model, 47.1 GB for Qwen4: both parts of UD-IQ2_XXS and part 1 of UD-Q4_K_M; from Hugging Face, resumable)
   derive     the corrected 2-bit file: an importance matrix from Q4_K_M over local text, then for qwen35 Q2_K down
              projections, for Qwen3-30B Q4_K_M's attention and Q4_K for the IQ4_XS down projections; then merged same-input
-             tensors (tools\gguf_splice.py, tools\gguf_fuse_gate_up.py); about 30 minutes
+             tensors (tools\gguf_splice.py, tools\gguf_fuse_gate_up.py); about 30 minutes. qwen4 uses Unsloth's file as it
+             is; qwen4-hybrid takes Q4_K_M's non-expert weights (tools\gguf_hybrid.py, 5 minutes)
   tune       how many layers' experts must stay on the CPU at -Context without spilling out of VRAM, then r = 2 or 3
   configure  writes kt-config.json beside run-kt-server.ps1, so the launcher runs with this machine's settings
   bionic     optional (-Bionic): adds the model to LM Studio Bionic's external-api-models.json
@@ -24,15 +26,16 @@ The results go to <InstallDir>\setup-state.json. Tested on one PC only (Arc B580
 .\setup-kt.ps1 -ModelDir D:\models\qwen35        # keep the 33 GB of models elsewhere (or reuse ones already there)
 .\setup-kt.ps1 -Stages check                     # only see whether this PC qualifies
 .\setup-kt.ps1 -Model qwen3-instruct              # Qwen3-30B-A3B-Instruct-2507 instead (source and build are shared)
+.\setup-kt.ps1 -Model qwen4-hybrid                # Qwen4-35B-A3B with Q4_K_M's non-expert weights (-Model qwen4: Unsloth's file, ~8% faster)
 .\setup-kt.ps1 -Stages tune,configure -Force     # re-tune, e.g. after a GPU or driver change
 .\setup-kt.ps1 -Stages bionic -Bionic -AcceptBionicExternalModelTerms
 #>
 param(
     [string]$InstallDir = '',
     [string]$ModelDir = '',
-    [ValidateSet('qwen35', 'qwen3-instruct', 'qwen3-thinking')][string]$Model = 'qwen35',
+    [ValidateSet('qwen35', 'qwen3-instruct', 'qwen3-thinking', 'qwen4', 'qwen4-hybrid')][string]$Model = 'qwen35',
     [string]$LlamaRepo = 'https://github.com/ggml-org/llama.cpp',
-    [string]$LlamaCommit = '33aeb17f85869279e3821f746bc645357139bc2c',
+    [string]$LlamaCommit = '',   # default: the commit the model's patch was made against (33aeb17, or 7a7142b for qwen4)
     [string]$Stages = 'check,source,build,models,derive,tune,configure',
     [int]$Context = 32768,
     [switch]$Bionic,
@@ -49,9 +52,6 @@ $InstallDir = (Resolve-Path $InstallDir).Path
 if (-not $ModelDir) { $ModelDir = Join-Path $InstallDir 'models' }
 New-Item -ItemType Directory -Force $ModelDir | Out-Null
 $ModelDir = (Resolve-Path $ModelDir).Path
-$Src = Join-Path $InstallDir 'llama.cpp'
-$Build = Join-Path $Src 'build-vulkan'
-$Bin = Join-Path $Build 'bin'
 $Work = Join-Path $InstallDir 'work'
 # Per-model facts. Sizes are bytes from Hugging Face's listings; GB figures are measured on the derived files.
 #   expertGB: one layer's routed experts in the derived file; kvKB: f16 context cache per token (full-attention layers)
@@ -76,17 +76,51 @@ $Profiles = @{
         Layers = 48; ExpertGB = 0.19; KvKB = 96; Q4ExpertGB = 0.366; Q4OtherGB = 1.0; MBPerExpert = 2.9; GpuMs = 12.5
         Recipe = 'q4-attn'; DownsQ4KM = '28'; DownsPure = '1|2|3|41|42|44|45|46|47'; Think = 'always' }
 }
+# Qwen4-35B-A3B (qwen4exp) needs llama.cpp 7a7142b. Its GGUFs come in two parts: part 2 of both is the same 11.5 GB per-layer
+# embedding, which stays in RAM (-ot per_layer_token_embd=CPU, mmap); the corrections read Q4_K_M's part 1 only. KvKB is
+# for the q8_0 cache it runs with (10 attention layers). Measured 4 Dec on the B580 at 32K: qwen4 4 CPU layers, r = 3
+# 36.8-39.7 tokens/s, KL 0.082; qwen4-hybrid 8 CPU layers, 34.0 tokens/s, KL 0.071 (LAB-NOTES, "Qwen4-35B-A3B").
+$q4Common = @{ Title = 'Qwen4-35B-A3B'; Repo = 'unsloth/Qwen4-35B-A3B-GGUF'; Arch = 'qwen4exp'; Llama = 'qwen4'
+    Coarse = 'Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf'; CoarseBytes = 11876524128
+    Embed = 'Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf'; EmbedBytes = 11520258240
+    Q4 = 'Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf'; Q4Bytes = 23664328800
+    DownloadFiles = @('UD-IQ2_XXS-00001-of-00002.gguf', 'UD-IQ2_XXS-00002-of-00002.gguf', 'UD-Q4_K_M-00001-of-00002.gguf')
+    Layers = 40; ExpertGB = 0.24; KvKB = 11; Q4ExpertGB = 0.505; Q4OtherGB = 2.95; MBPerExpert = 1.97; GpuMs = 16
+    OffGpuGB = 1.05   # in part 1 but never on the GPU: the CPU-side token embedding and the MTP block's experts
+    Think = 'both'; CacheType = 'q8_0'; TensorOverride = 'per_layer_token_embd=CPU'; LoadMode = 'mmap'; NoExact = $true }
+$Profiles['qwen4'] = $q4Common.Clone()
+$Profiles['qwen4'].Out = $q4Common.Coarse; $Profiles['qwen4'].OutGB = 11.88; $Profiles['qwen4'].Recipe = 'none'
+$Profiles['qwen4-hybrid'] = $q4Common.Clone()
+$Profiles['qwen4-hybrid'].Out = 'hybrid\Qwen4-35B-A3B-KT-hybrid-00001-of-00002.gguf'; $Profiles['qwen4-hybrid'].OutGB = 12.73
+$Profiles['qwen4-hybrid'].Recipe = 'hybrid'; $Profiles['qwen4-hybrid'].Title = 'Qwen4-35B-A3B hybrid'
 if (-not $Profiles.ContainsKey($Model)) { throw "Unknown -Model '$Model' (want $($Profiles.Keys -join ', '))" }
 $P = $Profiles[$Model]
+# the llama.cpp each model needs: the prototype's base, or the newer one Qwen4 needs, in its own folder
+$Llamas = @{
+    'base' = @{ Commit = '33aeb17f85869279e3821f746bc645357139bc2c'; Patch = 'prototype\llama-kt.patch'; Dir = 'llama.cpp' }
+    'qwen4' = @{ Commit = '7a7142b20f012d06e9a351e3ab0bc9b6553b9475'; Patch = 'prototype\llama-kt-qwen4.patch'; Dir = 'llama.cpp-qwen4' }
+}
+$L = $Llamas[$(if ($P.Llama) { $P.Llama } else { 'base' })]
+if (-not $LlamaCommit) { $LlamaCommit = $L.Commit }
+$Src = Join-Path $InstallDir $L.Dir
+$Build = Join-Path $Src 'build-vulkan'
+$Bin = Join-Path $Build 'bin'
 $Coarse = Join-Path $ModelDir $P.Coarse
 $Q4 = Join-Path $ModelDir $P.Q4
 $Merged = Join-Path $ModelDir $P.Out
+$Embed = if ($P.Embed) { Join-Path $ModelDir $P.Embed } else { $null }
+$GpuGB = $P.OutGB - $(if ($P.OffGpuGB) { $P.OffGpuGB } else { 0 })   # what the GPU must hold before any experts move to the CPU
 $statePath = Join-Path $InstallDir 'setup-state.json'
 $state = if (Test-Path $statePath) { Get-Content $statePath -Raw | ConvertFrom-Json } else { [pscustomobject]@{ done = @() } }
 # models, derive, tune and configure are done once per model: their names in the state carry the model ('derive:qwen3-instruct');
 # qwen35's keep the bare names that earlier versions wrote
 $perModel = 'models', 'derive', 'tune', 'configure'
-function Get-StageKey([string]$s) { if ($perModel -contains $s -and $Model -ne 'qwen35') { "${s}:$Model" } else { $s } }
+# source and build are shared by the models on the same llama.cpp: 'source' for the base, 'source:qwen4' for Qwen4's
+function Get-StageKey([string]$s) {
+    if ($perModel -contains $s -and $Model -ne 'qwen35') { "${s}:$Model" }
+    elseif (($s -eq 'source' -or $s -eq 'build') -and $P.Llama) { "${s}:$($P.Llama)" }
+    else { $s }
+}
 
 function Write-Step([string]$m) { Write-Host ("{0:HH:mm:ss} {1}" -f (Get-Date), $m) }
 function Save-State { $state | ConvertTo-Json -Depth 6 | Set-Content -Path $statePath -Encoding UTF8 }
@@ -203,7 +237,7 @@ function Invoke-Scan {
     $vram = if ($dgpu) { $dgpu.vramGB } else { 0 }
     $usable = $vram - 1.6
     $kv32 = 32768 * $P.KvKB / 1MB
-    $cpuLayers = [int][math]::Min($P.Layers, [math]::Max(0, [math]::Ceiling(($P.OutGB + $kv32 - $usable) / $P.ExpertGB)))
+    $cpuLayers = [int][math]::Min($P.Layers, [math]::Max(0, [math]::Ceiling(($GpuGB + $kv32 - $usable) / $P.ExpertGB)))
     # r: the CPU reads MBPerExpert per corrected expert, on each GPU layer, while the GPU spends GpuMs per token;
     # scaled to the bandwidth that gave r = 3 on the tested PC (qwen35: 38 GB/s)
     $need = 38 * ($P.MBPerExpert * ($P.Layers - 4) / $P.GpuMs) / (1.9 * 36 / 13)
@@ -260,6 +294,9 @@ function Invoke-Check {
     $notes.Add("RAM: $ramGB GB")
     if ($ramGB -lt 24) { $issues.Add("RAM is $ramGB GB: the 4-bit experts alone take about 18 GB") }
     elseif ($ramGB -lt 31) { $notes.Add('under 32 GB of RAM: corrections may not fit; tune falls back to the 2-bit tier alone') }
+    if ($P.Embed -and $ramGB -lt 48) {
+        $notes.Add("Qwen4 with corrections fills about 24-26 GB of RAM (its 11.5 GB embedding plus the 4-bit experts): with $ramGB GB, close other programs while it runs")
+    }
     $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
     $vs = if (Test-Path $vswhere) { & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath } else { $null }
     if (-not $vs) { $issues.Add('Visual Studio 2022 Build Tools with "Desktop development with C++" are not installed') }
@@ -274,8 +311,11 @@ function Invoke-Check {
     $needModels = 0
     if (-not (Test-Path $Coarse)) { $needModels += $P.CoarseBytes / 1GB }
     if (-not (Test-Path $Q4)) { $needModels += $P.Q4Bytes / 1GB }
-    $tempGB = if ($P.Recipe -eq 'q4-attn') { 37.0 } else { 17.0 }   # Qwen3-30B: a 17 GB requant plus two 10 GB steps
-    $needGB = $needModels + $P.OutGB + $tempGB   # the corrected file, plus temporary files during derive
+    if ($Embed -and -not (Test-Path $Embed)) { $needModels += $P.EmbedBytes / 1GB }
+    # Qwen3-30B: a 17 GB requant plus two 10 GB steps; qwen35: a 17 GB requant; Qwen4 needs none
+    $tempGB = switch ($P.Recipe) { 'q4-attn' { 37.0 } 'q2k-downs' { 17.0 } default { 0.0 } }
+    $outGB = if ($P.Recipe -eq 'none' -or (Test-Path $Merged)) { 0 } else { $P.OutGB }
+    $needGB = $needModels + $outGB + $tempGB   # the corrected file, plus temporary files during derive
     $free = [math]::Round((Get-PSDrive ($ModelDir.Substring(0, 1))).Free / 1GB, 1)
     $notes.Add("Free on the model drive: $free GB; needed about $([math]::Round($needGB, 1)) GB ($tempGB GB of it only during derive)")
     if ($free -lt $needGB) { $issues.Add("not enough space on the model drive ($free GB free, about $([math]::Round($needGB, 1)) GB needed)") }
@@ -291,7 +331,7 @@ function Invoke-Check {
 
 # ---------------------------------------------------------------- source
 function Invoke-Source {
-    $patch = Join-Path $here 'prototype\llama-kt.patch'
+    $patch = Join-Path $here $L.Patch
     if (-not (Test-Path $patch)) { throw "Not found: $patch" }
     if (Test-Path (Join-Path $Src '.git')) {
         $head = (& git -C $Src rev-parse HEAD).Trim()
@@ -345,20 +385,40 @@ function Invoke-Build {
 
 # ---------------------------------------------------------------- models
 function Invoke-Models {
-    if ((Test-Path $Coarse) -and (Test-Path $Q4) -and (Get-Item $Coarse).Length -eq $P.CoarseBytes -and (Get-Item $Q4).Length -eq $P.Q4Bytes) {
-        Write-Step "models: both GGUFs are already in $ModelDir"; return
-    }
-    Write-Step ("models: downloading into {0} (about {1:N1} GB from huggingface.co/{2}; rerun to resume)" -f $ModelDir, (($P.CoarseBytes + $P.Q4Bytes) / 1e9), $P.Repo)
+    $want = @(@($Coarse, $P.CoarseBytes), @($Q4, $P.Q4Bytes))
+    if ($Embed) { $want += , @($Embed, $P.EmbedBytes) }
+    $have = @($want | Where-Object { (Test-Path $_[0]) -and (Get-Item $_[0]).Length -eq $_[1] })
+    if ($have.Count -eq $want.Count) { Write-Step "models: the GGUFs are already in $ModelDir"; return }
+    $total = ($want | ForEach-Object { $_[1] } | Measure-Object -Sum).Sum
+    Write-Step ("models: downloading into {0} (about {1:N1} GB from huggingface.co/{2}; rerun to resume)" -f $ModelDir, ($total / 1e9), $P.Repo)
     if ($Model -eq 'qwen35') { & (Join-Path $here 'download-models.ps1') -Dest $ModelDir }
-    else { & (Join-Path $here 'download-models.ps1') -Dest $ModelDir -Repo $P.Repo -Files 'UD-IQ2_XXS.gguf', 'Q4_K_M.gguf' }
-    if (-not ((Test-Path $Coarse) -and (Test-Path $Q4))) { throw 'models: the download did not finish; run this stage again to resume' }
+    else {
+        $files = if ($P.DownloadFiles) { $P.DownloadFiles } else { @('UD-IQ2_XXS.gguf', 'Q4_K_M.gguf') }
+        & (Join-Path $here 'download-models.ps1') -Dest $ModelDir -Repo $P.Repo -Files $files
+    }
+    if (@($want | Where-Object { -not (Test-Path $_[0]) }).Count) { throw 'models: the download did not finish; run this stage again to resume' }
 }
 
 # ---------------------------------------------------------------- derive
 function Invoke-Derive {
+    if ($P.Recipe -eq 'none') { Write-Step "derive: not needed, $($P.Title) runs on Unsloth's 2-bit file as it is"; return }
     if ((Test-Path $Merged) -and -not $Force) { Write-Step 'derive: the corrected 2-bit file already exists'; return }
     New-Item -ItemType Directory -Force $Work | Out-Null
     $py = Get-Python
+    if ($P.Recipe -eq 'hybrid') {
+        # Qwen4: the 2-bit routed experts, Q4_K_M's tensors everywhere else; part 2 (the embedding) is the same file
+        New-Item -ItemType Directory -Force (Split-Path $Merged -Parent) | Out-Null
+        Write-Step 'derive: Q4_K_M''s non-expert weights into the 2-bit file (about 5 minutes)'
+        & $py.Exe @($py.Args + @('-I', "$here\tools\gguf_hybrid.py", $Coarse, $Q4, $Merged, '--gguf-py', (Join-Path $Src 'gguf-py')))
+        if ($LASTEXITCODE -ne 0) { throw 'derive: tools\gguf_hybrid.py failed' }
+        $part2 = $Merged -replace '-00001-of-(\d+)\.gguf$', '-00002-of-$1.gguf'
+        if (-not (Test-Path $part2)) {
+            try { New-Item -ItemType HardLink -Path $part2 -Target $Embed | Out-Null }
+            catch { Write-Step 'derive: copying the embedding part (no hard link on this drive)'; Copy-Item $Embed $part2 }
+        }
+        Write-Step "derive: wrote $Merged"
+        return
+    }
     $gpu = $state.gpu
     $freeGB = $gpu.freeMiB / 1024.0
     # Q4_K_M's experts per layer and other weights from the profile; leave 1.5 GB for buffers
@@ -424,6 +484,9 @@ function Measure-Server([int]$cpuMoe, [int]$r) {
     $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$here\run-kt-server.ps1`"", '-Bin', "`"$Bin`"", '-Model', "`"$Merged`"", '-Q4', "`"$Q4`"",
            '-CpuMoe', "$cpuMoe", '-R', "$r", '-Threads', "$($cpu.ktThreads)", '-Context', "$Context", '-Port', '8091', '-Device', "`"$($state.gpu.name)`"")
     if ($cpu.cpuMask) { $a += @('-CpuMask', $cpu.cpuMask) } else { $a += '-NoMask' }
+    # given explicitly, so a kt-config.json written for another model cannot fill them in
+    $a += @('-CacheType', $(if ($P.CacheType) { $P.CacheType } else { 'f16' }), '-LoadMode', $(if ($P.LoadMode) { $P.LoadMode } else { 'dio' }),
+            '-TensorOverride', $(if ($P.TensorOverride) { $P.TensorOverride } else { '""' }))
     $log = Join-Path $InstallDir "tune-$Model-c$cpuMoe-r$r"
     $p = Start-Process powershell -ArgumentList $a -WindowStyle Hidden -PassThru -RedirectStandardOutput "$log.out" -RedirectStandardError "$log.err"
     $ok = $false
@@ -453,7 +516,7 @@ function Invoke-Tune {
     $gpu = $state.gpu
     $freeGB = $gpu.freeMiB / 1024.0
     # the corrected file, its experts per layer and context cache per token from the profile; 1.2 GB of buffers
-    $need = $P.OutGB + $Context * $P.KvKB * 1KB / 1GB + 1.2
+    $need = $GpuGB + $Context * $P.KvKB * 1KB / 1GB + 1.2
     $est = [int][math]::Min($P.Layers, [math]::Max(0, [math]::Ceiling(($need - $freeGB) / $P.ExpertGB)))
     $n = [math]::Max(0, $est - 4)   # the estimate is cautious and the search below only moves up
     Write-Step "tune: CPU layers, starting at $n (estimate $est; each step starts the server, about a minute)"
@@ -482,6 +545,10 @@ function Invoke-Configure {
     $cfg = [ordered]@{ Bin = $Bin; Model = $Merged; Q4 = $Q4; Device = $state.gpu.name; CpuMoe = $t.cpuMoe; R = $t.r; Threads = $cpu.ktThreads; Context = $t.context
                        CpuMask = $(if ($cpu.cpuMask) { $cpu.cpuMask } else { '0x0' }); NoMask = (-not $cpu.cpuMask) }
     if ($P.Think -eq 'never') { $cfg.NoThinking = $true }   # Instruct-2507 has no thinking mode
+    if ($P.CacheType) { $cfg.CacheType = $P.CacheType }
+    if ($P.TensorOverride) { $cfg.TensorOverride = $P.TensorOverride }
+    if ($P.LoadMode) { $cfg.LoadMode = $P.LoadMode }
+    if ($P.NoExact) { $cfg.NoExact = $true }   # Qwen4 has no exact-Q4 prompt path yet
     # kt-config-<model>.json for this model (run-kt-server.ps1 -Config), and kt-config.json, the launcher's default: the last configured
     $path = Join-Path $here "kt-config-$Model.json"
     $cfg | ConvertTo-Json | Set-Content -Path $path -Encoding UTF8

@@ -111,7 +111,7 @@ This runs these steps; if one stops, rerun the same command and it carries on wh
 
 Close LM Studio and other GPU-heavy programs before the tune step.
 
-For the other models, run it again with `-Model qwen3-instruct` or `-Model qwen3-thinking`. More options are in [SETUP.md](SETUP.md).
+For the other models, run it again with `-Model qwen3-instruct`, `-Model qwen3-thinking`, `-Model qwen4` or `-Model qwen4-hybrid`. More options are in [SETUP.md](SETUP.md).
 
 **4. Build the start/stop window (optional).**
 
@@ -127,7 +127,7 @@ This creates `LLM Server.exe` next to `run-kt-server.ps1`, using the C# compiler
 
 | Option | What it does |
 | --- | --- |
-| Model | Qwen3.5-35B-A3B, or Qwen3-30B-A3B Instruct / Thinking if you set them up |
+| Model | Qwen3.5-35B-A3B, or Qwen3-30B-A3B Instruct / Thinking or Qwen4-35B-A3B (plain or hybrid) if you set them up |
 | Corrections | r = 3 (best quality), r = 2 (a bit faster) or off (fastest, 2-bit only) |
 | Context | How much conversation the model remembers: 16K, 32K or 64K tokens |
 | KV cache | Auto picks a smaller cache format at 32K and 64K so everything stays on the GPU. If the server's memory spills into system RAM, replies get about 6x slower, and the window warns you |
