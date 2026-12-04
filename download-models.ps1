@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
 Downloads the Qwen3.5-35B-A3B GGUFs that the MoE tests need, with resume and SHA-256 checks.
 
@@ -33,11 +33,11 @@ $base = "https://huggingface.co/$Repo/resolve/main"
 $Files = @($Files | ForEach-Object { $_ -split ',' } | Where-Object { $_ })   # powershell -File passes "a,b" as one string
 if ($Files.Count -gt 0) {
     # Windows PowerShell returns a JSON array as one object: write-output enumerates it
-    $list = @(Invoke-RestMethod -Uri "https://huggingface.co/api/models/$Repo/tree/main" -UseBasicParsing | Write-Output)
+    $list = @(Invoke-RestMethod -Uri "https://huggingface.co/api/models/$Repo/tree/main?recursive=true" -UseBasicParsing | Write-Output)
     $fileList = @(foreach ($suffix in $Files) {
         $e = @($list | Where-Object { $_.type -eq 'file' -and $_.path -like "*$suffix" -and $_.lfs })
         if ($e.Count -ne 1) { throw "$Repo has $($e.Count) files ending in '$suffix' (need exactly one)" }
-        @{ Name = $e[0].path; Bytes = [int64]$e[0].lfs.size; Sha = $e[0].lfs.oid }
+        @{ Name = (Split-Path $e[0].path -Leaf); Remote = $e[0].path; Bytes = [int64]$e[0].lfs.size; Sha = $e[0].lfs.oid }
     })
 } else {
     # Sizes and SHA-256 from https://huggingface.co/api/models/unsloth/Qwen3.5-35B-A3B-GGUF/tree/main, 28 Nov 2026.
@@ -61,7 +61,7 @@ foreach ($f in $fileList) {
         Write-Log "$($f.Name): already downloaded and verified"
         continue
     }
-    $url = "$base/$($f.Name)"
+    $url = "$base/$(if ($f.Remote) { $f.Remote } else { $f.Name })"   # files in a repo subfolder (split quants) are saved flat
     $have = if (Test-Path $part) { (Get-Item $part).Length } else { 0 }
     $segDir = Join-Path $TempDir "$($f.Name).ranges"
     New-Item -ItemType Directory -Force $segDir | Out-Null
