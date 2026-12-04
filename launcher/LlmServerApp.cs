@@ -47,10 +47,11 @@ class MainForm : Form
     string LogPath { get { return Path.Combine(dir, "LLM Server.log"); } }
     string McpPath { get { return Path.Combine(dir, "mcp-search.json"); } }
 
-    ComboBox model, corr, ctx, cache;
+    ComboBox preset, model, corr, ctx, cache;
     CheckBox exact, noThink, web;
     NumericUpDown exactMin, port;
-    Button startBtn, stopBtn, chatBtn;
+    Button startBtn, stopBtn, chatBtn, agentBtn;
+    bool applyingPreset;
     Label status;
     TextBox log;
     Timer timer;
@@ -66,6 +67,20 @@ class MainForm : Form
     // to system memory and decoding drops ~6x (32K f16: 12 tok/s, 32K q8_0: 58 tok/s on the B580, 3 Dec)
     // Auto: f16 up to 16K, q8_0 at 32K, q4_0 at 64K
     static readonly string[] CacheNames = { "Auto (sized to fit)", "f16", "q8_0", "q4_0" };
+    // Agent: for Qwen Code and other tool-using programs. Qwen3.5 (lowest KL), r = 3, 64K with a q8_0 cache (4 CPU
+    // layers fit; 26 tok/s after a 56K prompt, 2 Dec), thinking off (an agent takes many steps), no exact prompts
+    // (each step's new tokens are few: the server reuses the cached prompt), no web search (the agent has its own tools)
+    static readonly string[] PresetNames = { "Custom (the settings below)", "Agent: Qwen Code and other tool-using programs (64K)" };
+    // Qwen Code's start script, beside this exe or where the setup put it
+    string AgentScript
+    {
+        get
+        {
+            foreach (var p in new[] { Path.Combine(dir, "Start-QwenCode.ps1"), @"E:\agents\Start-QwenCode.ps1" })
+                if (File.Exists(p)) return p;
+            return null;
+        }
+    }
     bool spillChecked;
 
     public MainForm()
@@ -78,6 +93,8 @@ class MainForm : Form
         try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
 
         int lx = 14, cx = 150, y = 14, row = 32;
+        ClientSize = new Size(620, 620 + row);
+        preset = AddCombo("Preset", lx, cx, y, 360); preset.Items.AddRange(PresetNames); y += row;
         model = AddCombo("Model", lx, cx, y, 300); y += row;
         corr = AddCombo("Corrections", lx, cx, y, 300); corr.Items.AddRange(CorrNames); y += row;
         ctx = AddCombo("Context", lx, cx, y, 120); ctx.Items.AddRange(CtxNames);
@@ -100,7 +117,9 @@ class MainForm : Form
         startBtn = new Button { Left = lx, Top = y, Width = 130, Height = 32, Text = "Start server" };
         stopBtn = new Button { Left = lx + 140, Top = y, Width = 130, Height = 32, Text = "Stop server" };
         chatBtn = new Button { Left = lx + 280, Top = y, Width = 130, Height = 32, Text = "Open chat" };
-        Controls.Add(startBtn); Controls.Add(stopBtn); Controls.Add(chatBtn);
+        agentBtn = new Button { Left = lx + 420, Top = y, Width = 150, Height = 32, Text = "Open Qwen Code" };
+        Controls.Add(startBtn); Controls.Add(stopBtn); Controls.Add(chatBtn); Controls.Add(agentBtn);
+        agentBtn.Click += delegate { OpenAgent(); };
         startBtn.Click += delegate { StartServer(); };
         stopBtn.Click += delegate { StopServer(); };
         chatBtn.Click += delegate { Process.Start("http://127.0.0.1:" + port.Value + "/"); };
@@ -133,8 +152,13 @@ class MainForm : Form
         exact.CheckedChanged += delegate { exactMin.Enabled = exact.Checked && startBtn.Enabled; };
         web.Enabled = File.Exists(McpPath);
 
-        model.SelectedIndex = 0; corr.SelectedIndex = 0; ctx.SelectedIndex = 1; cache.SelectedIndex = 0;
+        model.SelectedIndex = 0; corr.SelectedIndex = 0; ctx.SelectedIndex = 1; cache.SelectedIndex = 0; preset.SelectedIndex = 0;
         LoadSettings();
+        preset.SelectedIndexChanged += delegate { if (preset.SelectedIndex == 1) ApplyAgentPreset(); };
+        // changing a setting by hand makes it a custom setup again
+        EventHandler custom = delegate { if (!applyingPreset && preset.SelectedIndex != 0) preset.SelectedIndex = 0; };
+        foreach (var c in new[] { model, corr, ctx, cache }) c.SelectedIndexChanged += custom;
+        foreach (var c in new[] { exact, noThink, web }) c.CheckedChanged += custom;
         UpdateThinkBox();
 
         if (!File.Exists(Script))
@@ -298,7 +322,8 @@ class MainForm : Form
         startBtn.Enabled = canStart && File.Exists(Script);
         stopBtn.Enabled = canStop;
         chatBtn.Enabled = canChat;
-        foreach (Control c in new Control[] { model, corr, ctx, cache, exact, web, port }) c.Enabled = canStart;
+        agentBtn.Enabled = canChat && AgentScript != null;
+        foreach (Control c in new Control[] { preset, model, corr, ctx, cache, exact, web, port }) c.Enabled = canStart;
         web.Enabled = canStart && File.Exists(McpPath);
         exactMin.Enabled = canStart && exact.Checked;
         UpdateThinkBox();
@@ -433,6 +458,35 @@ class MainForm : Form
         try { File.AppendAllText(LogPath, line + Environment.NewLine); } catch { }
     }
 
+    // ---- agent preset ----
+
+    void ApplyAgentPreset()
+    {
+        applyingPreset = true;
+        try
+        {
+            model.SelectedIndex = 0;                 // Qwen3.5-35B-A3B
+            corr.SelectedIndex = 0;                  // r = 3
+            ctx.SelectedIndex = Array.IndexOf(CtxValues, 65536);
+            cache.SelectedIndex = Array.IndexOf(CacheNames, "q8_0");
+            exact.Checked = false;
+            noThink.Checked = true;
+            web.Checked = false;
+        }
+        finally { applyingPreset = false; }
+        UpdateThinkBox();
+        AppendLog("Agent preset: Qwen3.5, r = 3, 64K context with a q8_0 cache, thinking off. Start the server, then Open Qwen Code" +
+                  (AgentScript == null ? " (not found: put Start-QwenCode.ps1 beside this exe)." : "."));
+    }
+
+    void OpenAgent()
+    {
+        string s = AgentScript;
+        if (s == null) { MessageBox.Show(this, "Start-QwenCode.ps1 was not found beside this exe or in E:\\agents.", Text); return; }
+        Process.Start(new ProcessStartInfo("powershell.exe", "-NoProfile -ExecutionPolicy Bypass -STA -File \"" + s + "\"")
+            { UseShellExecute = true, WorkingDirectory = Path.GetDirectoryName(s) });
+    }
+
     // ---- settings ----
 
     void SaveSettings()
@@ -442,7 +496,7 @@ class MainForm : Form
             var m = (ModelChoice)model.SelectedItem;
             File.WriteAllLines(IniPath, new[]
             {
-                "model=" + m.Name, "corr=" + corr.SelectedIndex, "ctx=" + ctx.SelectedIndex, "cache=" + cache.SelectedIndex,
+                "preset=" + preset.SelectedIndex, "model=" + m.Name, "corr=" + corr.SelectedIndex, "ctx=" + ctx.SelectedIndex, "cache=" + cache.SelectedIndex,
                 "exact=" + exact.Checked, "exactMin=" + exactMin.Value, "noThink=" + noThink.Checked, "web=" + web.Checked, "port=" + port.Value
             });
         }
@@ -467,6 +521,7 @@ class MainForm : Form
             if (kv.TryGetValue("noThink", out v)) noThink.Checked = v == "True";
             if (kv.TryGetValue("web", out v)) web.Checked = v == "True" && File.Exists(McpPath);
             if (kv.TryGetValue("port", out v) && int.TryParse(v, out n) && n >= 1024 && n <= 65535) port.Value = n;
+            if (kv.TryGetValue("preset", out v) && int.TryParse(v, out n) && n >= 0 && n < PresetNames.Length) preset.SelectedIndex = n;
         }
         catch { }
     }
