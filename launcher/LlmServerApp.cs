@@ -35,6 +35,7 @@ class ModelChoice
     public string Config;     // -Config file, or null for the script's default model (Qwen3.5-35B-A3B)
     public bool CanThink;     // offer "Turn off thinking"
     public bool CanExact = true;   // offer "Exact prompts" (Qwen4 has no exact-Q4 prompt path yet)
+    public bool CanMtp;       // offer "MTP drafts" (the model has an MTP layer: Qwen4)
     public string Bin;        // the settings file's llama.cpp build, when it is not this folder's (Qwen4)
     public override string ToString() { return Name; }
 }
@@ -48,7 +49,7 @@ class MainForm : Form
     string McpPath { get { return Path.Combine(dir, "mcp-search.json"); } }
 
     ComboBox preset, model, corr, ctx, cache;
-    CheckBox exact, noThink, web;
+    CheckBox exact, noThink, mtp, web;
     NumericUpDown exactMin, port;
     Button startBtn, stopBtn, chatBtn, agentBtn;
     bool applyingPreset;
@@ -93,7 +94,7 @@ class MainForm : Form
         try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
 
         int lx = 14, cx = 150, y = 14, row = 32;
-        ClientSize = new Size(620, 620 + row);
+        ClientSize = new Size(620, 620 + row + row - 4);
         preset = AddCombo("Preset", lx, cx, y, 360); preset.Items.AddRange(PresetNames); y += row;
         model = AddCombo("Model", lx, cx, y, 300); y += row;
         corr = AddCombo("Corrections", lx, cx, y, 300); corr.Items.AddRange(CorrNames); y += row;
@@ -109,6 +110,9 @@ class MainForm : Form
         Controls.Add(exactMin);
         AddLabel("tokens", cx + 230, y + 2); y += row - 2;
         noThink = new CheckBox { Left = cx, Top = y, Width = 300, Text = "Turn off thinking" }; Controls.Add(noThink); y += row - 4;
+        // Qwen4's own MTP layer drafts the next token (4 Dec, B580): code +23% with corrections off, +8% at r = 3; prose about the same
+        mtp = new CheckBox { Left = cx, Top = y, Width = 440, Text = "MTP drafts (Qwen4: faster code and tool calls)" };
+        Controls.Add(mtp); y += row - 4;
         web = new CheckBox { Left = cx, Top = y, Width = 360, Text = "Web search tool for the model (DuckDuckGo)" }; Controls.Add(web); y += row;
         AddLabel("Port", lx, y + 2);
         port = new NumericUpDown { Left = cx, Top = y, Width = 80, Minimum = 1024, Maximum = 65535, Value = 8080 };
@@ -146,8 +150,8 @@ class MainForm : Form
         model.Items.Add(new ModelChoice { Name = "Qwen3.5-35B-A3B (everyday)", Config = null, CanThink = true });
         AddModel("Qwen3-30B-A3B Instruct 2507", "kt-config-qwen3-instruct.json", false);
         AddModel("Qwen3-30B-A3B Thinking 2507", "kt-config-qwen3-thinking.json", false);
-        AddModel("Qwen4-35B-A3B", "kt-config-qwen4.json", true, false);
-        AddModel("Qwen4-35B-A3B hybrid (better answers, ~8% slower)", "kt-config-qwen4-hybrid.json", true, false);
+        AddModel("Qwen4-35B-A3B", "kt-config-qwen4.json", true, false, true);
+        AddModel("Qwen4-35B-A3B hybrid (better answers, ~8% slower)", "kt-config-qwen4-hybrid.json", true, false, true);
         model.SelectedIndexChanged += delegate { UpdateThinkBox(); };
         exact.CheckedChanged += delegate { exactMin.Enabled = exact.Checked && startBtn.Enabled; };
         web.Enabled = File.Exists(McpPath);
@@ -158,7 +162,7 @@ class MainForm : Form
         // changing a setting by hand makes it a custom setup again
         EventHandler custom = delegate { if (!applyingPreset && preset.SelectedIndex != 0) preset.SelectedIndex = 0; };
         foreach (var c in new[] { model, corr, ctx, cache }) c.SelectedIndexChanged += custom;
-        foreach (var c in new[] { exact, noThink, web }) c.CheckedChanged += custom;
+        foreach (var c in new[] { exact, noThink, mtp, web }) c.CheckedChanged += custom;
         UpdateThinkBox();
 
         if (!File.Exists(Script))
@@ -184,7 +188,7 @@ class MainForm : Form
         Controls.Add(new Label { Left = x, Top = y, AutoSize = true, Text = text });
     }
 
-    void AddModel(string name, string file, bool canThink, bool canExact = true)
+    void AddModel(string name, string file, bool canThink, bool canExact = true, bool canMtp = false)
     {
         string path = Path.Combine(dir, file);
         if (!File.Exists(path)) return;
@@ -195,7 +199,7 @@ class MainForm : Form
             if (mt.Success) bin = mt.Groups[1].Value.Replace("\\\\", "\\");
         }
         catch { }
-        model.Items.Add(new ModelChoice { Name = name, Config = path, CanThink = canThink, CanExact = canExact, Bin = bin });
+        model.Items.Add(new ModelChoice { Name = name, Config = path, CanThink = canThink, CanExact = canExact, CanMtp = canMtp, Bin = bin });
     }
 
     void UpdateThinkBox()
@@ -206,6 +210,7 @@ class MainForm : Form
         bool ex = m == null || m.CanExact;
         exact.Enabled = ex && startBtn.Enabled;
         exactMin.Enabled = ex && exact.Checked && startBtn.Enabled;
+        mtp.Enabled = m != null && m.CanMtp && startBtn.Enabled;   // stays checked for when a Qwen4 model is picked again
     }
 
     // folders whose llama-server processes are this window's: its own, and any model's separate build
@@ -357,6 +362,7 @@ class MainForm : Form
         a.Append(" -Port ").Append(port.Value);
         if (exact.Checked && m.CanExact) a.Append(" -ExactPrompt -ExactMin ").Append(exactMin.Value);
         if (noThink.Checked && m.CanThink) a.Append(" -NoThinking");
+        if (mtp.Checked && m.CanMtp) a.Append(" -Mtp");
         if (web.Checked && File.Exists(McpPath)) a.Append(" -McpConfig \"").Append(McpPath).Append('"');
 
         log.Clear();
@@ -497,7 +503,7 @@ class MainForm : Form
             File.WriteAllLines(IniPath, new[]
             {
                 "preset=" + preset.SelectedIndex, "model=" + m.Name, "corr=" + corr.SelectedIndex, "ctx=" + ctx.SelectedIndex, "cache=" + cache.SelectedIndex,
-                "exact=" + exact.Checked, "exactMin=" + exactMin.Value, "noThink=" + noThink.Checked, "web=" + web.Checked, "port=" + port.Value
+                "exact=" + exact.Checked, "exactMin=" + exactMin.Value, "noThink=" + noThink.Checked, "mtp=" + mtp.Checked, "web=" + web.Checked, "port=" + port.Value
             });
         }
         catch { }
@@ -519,6 +525,7 @@ class MainForm : Form
             if (kv.TryGetValue("exact", out v)) exact.Checked = v == "True";
             if (kv.TryGetValue("exactMin", out v) && int.TryParse(v, out n) && n >= 49 && n <= 2048) exactMin.Value = n;
             if (kv.TryGetValue("noThink", out v)) noThink.Checked = v == "True";
+            if (kv.TryGetValue("mtp", out v)) mtp.Checked = v == "True";
             if (kv.TryGetValue("web", out v)) web.Checked = v == "True" && File.Exists(McpPath);
             if (kv.TryGetValue("port", out v) && int.TryParse(v, out n) && n >= 1024 && n <= 65535) port.Value = n;
             if (kv.TryGetValue("preset", out v) && int.TryParse(v, out n) && n >= 0 && n < PresetNames.Length) preset.SelectedIndex = n;

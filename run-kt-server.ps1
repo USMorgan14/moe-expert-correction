@@ -17,6 +17,7 @@ Close LM Studio first. Stop the server with Ctrl+C.
 .\run-kt-server.ps1 -Config .\kt-config-qwen3-instruct.json   # another model's tuned settings (setup-kt.ps1 -Model)
 .\run-kt-server.ps1 -Ubatch 2048   # prompts ~1.8x faster, ~0.4 GB more VRAM
 .\run-kt-server.ps1 -Ubatch 16     # prompts corrected too, but only ~130 prompt tokens/s
+.\run-kt-server.ps1 -Config .\kt-config-qwen4.json -Mtp -R 0   # Qwen4 with MTP drafts: ~23% faster on code
 
 .NOTES
 Prompts are processed in batches of -Ubatch tokens. The prototype corrects batches of up to 16 tokens (48 with
@@ -38,6 +39,11 @@ The default model is UD-IQ2_XXS with Q2_K down projections (README, "Q2_K down p
 them about 3x faster than IQ2_S (77.0 against 62.6 tokens/s for the coarse tier) at 3-6% lower KL, for 0.08 GB more
 VRAM. Its expert gate/up, shared-expert gate/up and linear-attention beta/alpha weights are each merged into one tensor per layer (tools\gguf_fuse_gate_up.py), one GPU job instead
 of two, at identical KL. Pass -Model with the original UD-IQ2_XXS file to go back.
+-Mtp (Qwen4) drafts the next token with the model's own MTP layer (blk.40, Q4_K in Unsloth's file) and checks it together
+with the current one. Measured 4 Dec on the B580 at 32K, 400 greedy tokens: code 56.2 -> 69.1 tokens/s with corrections off
+(90% of drafts accepted), 38.1 -> 41.2-41.8 with r = 3; prose 56.7 -> 57.3 and 43.3 -> 41.8. Each token of the checked pair
+gets its own CPU corrections, which takes back most of the gain at r = 3. Drafting 2-3 tokens was no faster (the GPU reads
+the experts of every drafted token), and --spec-draft-p-min slowed decoding at every threshold tried.
 #>
 param(
     [int]$R = 3,
@@ -60,6 +66,9 @@ param(
     [string]$TensorOverride = '',   # llama-server -ot, e.g. 'per_layer_token_embd=CPU' (Qwen4's 11.5 GB embedding stays in RAM)
     [string]$LoadMode = 'dio',   # -lm: dio reads the file once; mmap lets Windows drop unused pages when RAM is short (Qwen4)
     [switch]$NoExact,   # the model has no exact-Q4 prompt path (Qwen4): -ExactPrompt is ignored
+    [switch]$Mtp,   # speculative decoding with the model's own MTP layer (Qwen4; see .NOTES)
+    [int]$MtpDraft = 1,   # tokens drafted per step: 1 is fastest on the B580 (2-3 make the GPU read too many experts)
+    [switch]$CanMtp,   # set by the settings file when the model has an MTP layer and its llama.cpp supports it
     [string]$Bin = 'E:\llama.cpp-killtests\build-vulkan\bin',
     [string]$Model = 'D:\llm-models\killtests\Qwen3.5-35B-A3B-UD-IQ2_XXS-Q2_K-downs-merged.gguf',
     [string]$Q4 = 'D:\llm-models\unsloth\Qwen3.5-35B-A3B-GGUF\Qwen3.5-35B-A3B-Q4_K_M.gguf'
@@ -122,11 +131,17 @@ if (-not $NoMask) { $srvArgs += @('--cpu-mask', $CpuMask, '--cpu-strict', '1') }
 if ($NoThinking) { $srvArgs += @('--reasoning', 'off') }
 if ($CacheType -ne 'f16') { $srvArgs += @('-ctk', $CacheType, '-ctv', $CacheType) }
 if ($TensorOverride) { $srvArgs += @('-ot', $TensorOverride) }
+if ($Mtp -and -not $CanMtp) {
+    Write-Warning 'This model has no MTP layer (or its llama.cpp cannot use it): -Mtp is ignored'
+    $Mtp = $false
+}
+if ($Mtp) { $srvArgs += @('--spec-type', 'draft-mtp', '--spec-draft-n-max', "$MtpDraft") }
 if ($McpConfig) {
     if (-not (Test-Path $McpConfig)) { throw "Not found: $McpConfig" }
     $srvArgs += @('--mcp-servers-config', $McpConfig)   # tools reach the web; llama-server then allows only localhost pages
 }
 $exact = if ($ExactPrompt) { "; prompt batches of $ExactMin+ tokens use the Q4 experts" } else { '' }
+if ($Mtp) { $exact += "; MTP drafts $MtpDraft token(s) ahead" }
 Write-Host "Correcting r = $R experts per layer$exact; chat at http://127.0.0.1:$Port once the model has loaded"
 & (Join-Path $Bin 'llama-server.exe') @srvArgs
 

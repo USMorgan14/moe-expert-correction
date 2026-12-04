@@ -87,7 +87,9 @@ $q4Common = @{ Title = 'Qwen4-35B-A3B'; Repo = 'unsloth/Qwen4-35B-A3B-GGUF'; Arc
     DownloadFiles = @('UD-IQ2_XXS-00001-of-00002.gguf', 'UD-IQ2_XXS-00002-of-00002.gguf', 'UD-Q4_K_M-00001-of-00002.gguf')
     Layers = 40; ExpertGB = 0.24; KvKB = 11; Q4ExpertGB = 0.505; Q4OtherGB = 2.95; MBPerExpert = 1.97; GpuMs = 16
     OffGpuGB = 1.05   # in part 1 but never on the GPU: the CPU-side token embedding and the MTP block's experts
-    Think = 'both'; CacheType = 'q8_0'; TensorOverride = 'per_layer_token_embd=CPU'; LoadMode = 'mmap'; NoExact = $true }
+    Think = 'both'; CacheType = 'q8_0'; TensorOverride = 'per_layer_token_embd=CPU'; LoadMode = 'mmap'; NoExact = $true
+    # run-kt-server.ps1 -Mtp loads the MTP block too: about 0.75 GB more VRAM (tuned for without it; both files still fit at 32K on the B580)
+    CanMtp = $true }
 $Profiles['qwen4'] = $q4Common.Clone()
 $Profiles['qwen4'].Out = $q4Common.Coarse; $Profiles['qwen4'].OutGB = 11.88; $Profiles['qwen4'].Recipe = 'none'
 $Profiles['qwen4-hybrid'] = $q4Common.Clone()
@@ -549,6 +551,7 @@ function Invoke-Configure {
     if ($P.TensorOverride) { $cfg.TensorOverride = $P.TensorOverride }
     if ($P.LoadMode) { $cfg.LoadMode = $P.LoadMode }
     if ($P.NoExact) { $cfg.NoExact = $true }   # Qwen4 has no exact-Q4 prompt path yet
+    if ($P.CanMtp) { $cfg.CanMtp = $true }     # the model's MTP layer works with run-kt-server.ps1 -Mtp
     # kt-config-<model>.json for this model (run-kt-server.ps1 -Config), and kt-config.json, the launcher's default: the last configured
     $path = Join-Path $here "kt-config-$Model.json"
     $cfg | ConvertTo-Json | Set-Content -Path $path -Encoding UTF8

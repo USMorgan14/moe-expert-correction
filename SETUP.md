@@ -67,6 +67,7 @@ The setup runs in stages and can be rerun; finished stages are skipped:
 .\run-kt-server.ps1                 # chat at http://127.0.0.1:8080, with the last configured model's settings
 .\run-kt-server.ps1 -Config .\kt-config-qwen3-instruct.json   # a particular model
 .\run-kt-server.ps1 -NoThinking     # no thinking block
+.\run-kt-server.ps1 -Config .\kt-config-qwen4.json -Mtp   # Qwen4: its MTP layer drafts the next token (code 8-12% faster at r = 3, 23% with -R 0)
 .\test-kt-server.ps1 -Stop          # speed after a short and a long prompt
 ```
 
