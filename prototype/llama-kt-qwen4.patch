@@ -209,10 +209,10 @@ index 0000000..a8f8ae8
 +}
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-kt.cpp b/ggml/src/ggml-vulkan/ggml-vulkan-kt.cpp
 new file mode 100644
-index 0000000..507bb30
+index 0000000..2eb73bc
 --- /dev/null
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan-kt.cpp
-@@ -0,0 +1,1843 @@
+@@ -0,0 +1,1899 @@
 +// Synchronous expert correction for MoE models: the week-4 prototype of "defer the correction, not the expert".
 +//
 +// The GPU runs every routed expert from a coarse (~2-bit) copy in VRAM. For each MoE layer of a small ubatch:
@@ -232,6 +232,7 @@ index 0000000..507bb30
 +//   LLAMA_KT_MAX_T     largest ubatch that is corrected (default 16)
 +//   LLAMA_KT_POLLS     GPU poll budget per layer before it keeps the coarse output (default 150000, ~25 ms)
 +//   LLAMA_KT_LAYERS    layers to correct, e.g. "8-39" or "0,2,4-7" (default all)
++//   LLAMA_KT_R_LAYERS  r per layer, overriding LLAMA_KT_R where given, e.g. "4-11:5,12-29:3,30-39:2"
 +//   LLAMA_KT_DRY       1: run the hand-off but answer with no corrections (measures the overhead)
 +//   LLAMA_KT_PREFETCH  1 (default) reads the corrected layers' Q4 experts into RAM in the background at start-up,
 +//                      2 does it before the first graph runs, 0 skips it
@@ -244,6 +245,8 @@ index 0000000..507bb30
 +//                      expert input and prefetch the K experts it ranks highest into the CPU caches while the GPU
 +//                      runs that layer's attention, so most of the next request reads L3 instead of DRAM (default 3;
 +//                      0 turns it off; 4 was best before the B580 kernels got faster and the gap between layers shrank)
++//   LLAMA_KT_HC_NORM   1 (default): for models with hyper-connections (qwen4exp) the predictor rescales the router by
++//                      the mean over the streams of hc_ffn_norm; 0 uses the router as it is (59.8% -> 60.4% predicted)
 +//   LLAMA_KT_R_MIN, LLAMA_KT_GATE_MIN  past the first R_MIN experts of a token, correct one only if its normalized
 +//                      gate is at least GATE_MIN (defaults: all r, 0)
 +//   LLAMA_KT_FAST_DOWN 1 (default): Q5_K down projections use the AVX2 kernel in ggml-vulkan-kt-avx2.cpp when the CPU
@@ -312,6 +315,7 @@ index 0000000..507bb30
 +    expert_mat gate, up, down;
 +    const float * router = nullptr;  // ffn_gate_inp [n_expert][n_embd], F32, if the file has it
 +    const float * norm   = nullptr;  // post_attention_norm [n_embd], F32: the router's input is rms-normed h times this
++    std::vector<float> norm_own;     // qwen4exp: the mean over the hyper-connection streams of hc_ffn_norm [n_embd][hc]
 +    std::vector<uint8_t> pred;       // LLAMA_KT_PREDICT: router rows in Q8_0, rescaled to read the previous layer's input
 +};
 +
@@ -552,6 +556,7 @@ index 0000000..507bb30
 +    int64_t  spin_us   = 3000;
 +    bool     prefetch  = true;
 +    std::vector<uint8_t> layer_on;  // empty: all layers
++    std::vector<int8_t> r_layer;    // LLAMA_KT_R_LAYERS: r of each layer (-1: the global r)
 +    std::string path;
 +
 +    // the Q4 GGUF, mapped read-only
@@ -650,6 +655,32 @@ index 0000000..507bb30
 +        i = j + 1;
 +    }
 +    return on;
++}
++
++// LLAMA_KT_R_LAYERS: "a-b:r" or "a:r" items, comma-separated; layers not named keep the global r (-1)
++std::vector<int8_t> parse_r_layers(const std::string & s) {
++    std::vector<int8_t> rl;
++    size_t i = 0;
++    while (i < s.size()) {
++        size_t j = s.find(',', i);
++        std::string part = s.substr(i, j == std::string::npos ? std::string::npos : j - i);
++        int a = -1, b = -1, r = -1;
++        if (sscanf(part.c_str(), "%d-%d:%d", &a, &b, &r) == 3 || (sscanf(part.c_str(), "%d:%d", &a, &r) == 2 && (b = a) >= 0)) {
++            if (a >= 0 && b >= a && b < 4096 && r >= 0 && r <= 32) {
++                if ((int) rl.size() <= b) {
++                    rl.resize(b + 1, -1);
++                }
++                for (int l = a; l <= b; l++) {
++                    rl[l] = (int8_t) r;
++                }
++            }
++        }
++        if (j == std::string::npos) {
++            break;
++        }
++        i = j + 1;
++    }
++    return rl;
 +}
 +
 +// ---- the Q4 experts ----
@@ -773,6 +804,27 @@ index 0000000..507bb30
 +                    }
 +                }
 +            }
++            // qwen4exp has no plain norm in front of the router: its input is the mean over the hc streams of
++            // rms-normed stream s times hc_ffn_norm[:, s], each gated. The streams' mean norm weight stands in for it.
++            if (!lw.norm) {
++                char name[128];
++                snprintf(name, sizeof(name), "blk.%d.hc_ffn_norm.weight", il);
++                const int64_t id = gguf_find_tensor(gg, name);
++                const ggml_tensor * t = id >= 0 ? ggml_get_tensor(meta, name) : nullptr;
++                const int64_t ne0 = lw.gate.cols;
++                if (t && gguf_get_tensor_type(gg, id) == GGML_TYPE_F32 && ggml_nelements(t) % ne0 == 0 && ggml_nelements(t) > ne0) {
++                    const float * p = (const float *) (st.base + data_off + gguf_get_tensor_offset(gg, id));
++                    const int64_t hc = ggml_nelements(t) / ne0;
++                    if ((const uint8_t *) (p + hc * ne0) <= st.base + st.size && env_int("LLAMA_KT_HC_NORM", 1)) {
++                        lw.norm_own.assign(ne0, 0.0f);
++                        for (int64_t s = 0; s < hc; s++) {
++                            for (int64_t i = 0; i < ne0; i++) {
++                                lw.norm_own[i] += p[s * ne0 + i] / (float) hc;
++                            }
++                        }
++                    }
++                }
++            }
 +        }
 +        if ((int) st.layers.size() <= il) {
 +            st.layers.resize(il + 1);
@@ -831,12 +883,14 @@ index 0000000..507bb30
 +        if (!corrected(st, il) || !corrected(st, il - 1) || !L.router) {
 +            continue;
 +        }
-+        bool use_norm = L.norm && P.norm;
++        const float * ln = L.norm ? L.norm : (L.norm_own.empty() ? nullptr : L.norm_own.data());
++        const float * pn = P.norm ? P.norm : (P.norm_own.empty() ? nullptr : P.norm_own.data());
++        bool use_norm = ln && pn;
 +        for (int64_t i = 0; i < ne && use_norm; i++) {
-+            use_norm = std::fabs(P.norm[i]) > 1e-6f;
++            use_norm = std::fabs(pn[i]) > 1e-6f;
 +        }
 +        for (int64_t i = 0; i < ne; i++) {
-+            scale[i] = use_norm ? L.norm[i] / P.norm[i] : 1.0f;
++            scale[i] = use_norm ? ln[i] / pn[i] : 1.0f;
 +        }
 +        L.pred.resize(st.pred_row * nx);
 +        for (int64_t e = 0; e < nx; e++) {
@@ -1323,7 +1377,8 @@ index 0000000..507bb30
 +        }
 +
 +        // the top-r gates of each token, computed at Q4 straight into the BAR slot
-+        const int r = S.dry ? 0 : std::min(S.r.load(std::memory_order_relaxed), nu);
++        const int r_il = il < (int) S.r_layer.size() && S.r_layer[il] >= 0 ? S.r_layer[il] : S.r.load(std::memory_order_relaxed);
++        const int r = S.dry ? 0 : std::min(r_il, nu);
 +        phase_times tm;
 +        const int np = C.run(lw, T, nu, ids.data(), gates.data(), x.data(), r, masks.data(), slot + 64 * 4, &tm);
 +        for (int t = 0; t < T; t++) {
@@ -1457,6 +1512,7 @@ index 0000000..507bb30
 +        g_gate_min = gm ? (float) atof(gm) : 0.0f;
 +    }
 +    st.layer_on = parse_layers(env_str("LLAMA_KT_LAYERS"));
++    st.r_layer  = parse_r_layers(env_str("LLAMA_KT_R_LAYERS"));
 +    st.predict_k = std::max(0, std::min(32, env_int("LLAMA_KT_PREDICT", 3)));
 +    if (!load_weights(st)) {
 +        return false;

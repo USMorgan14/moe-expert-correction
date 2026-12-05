@@ -110,8 +110,9 @@ class MainForm : Form
         Controls.Add(exactMin);
         AddLabel("tokens", cx + 230, y + 2); y += row - 2;
         noThink = new CheckBox { Left = cx, Top = y, Width = 300, Text = "Turn off thinking" }; Controls.Add(noThink); y += row - 4;
-        // Qwen4's own MTP layer drafts the next token (4 Dec, B580): code +23% with corrections off, +8% at r = 3; prose about the same
-        mtp = new CheckBox { Left = cx, Top = y, Width = 440, Text = "MTP drafts (Qwen4: faster code and tool calls)" };
+        // Qwen4's own MTP layer drafts the next token, but its 0.75 GB moves 3 more expert layers to the CPU (CpuMoeMtp in the
+        // settings file). Against the default 1 CPU layer (4 Dec, B580): corrections off, code +6% and prose -12%; r = 3, both -15%
+        mtp = new CheckBox { Left = cx, Top = y, Width = 440, Text = "MTP drafts (Qwen4, corrections off: ~6% faster code, slower prose)" };
         Controls.Add(mtp); y += row - 4;
         web = new CheckBox { Left = cx, Top = y, Width = 360, Text = "Web search tool for the model (DuckDuckGo)" }; Controls.Add(web); y += row;
         AddLabel("Port", lx, y + 2);

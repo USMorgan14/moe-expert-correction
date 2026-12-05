@@ -850,6 +850,49 @@ Qwen4's MTP block (`blk.40`, Q4_K in both the IQ2 and the hybrid file, 0.49 GB) 
 - **`--spec-draft-p-min`** (skip drafts the MTP head is unsure of) slowed decoding at 0.6 and 0.8 although almost every remaining draft was accepted; a control run without it reproduced 41.8, so the slowdown is the option's own.
 - **Memory:** the MTP block and its draft context add about 0.75 GB of VRAM (10,542 -> 11,279 MB dedicated, 162 -> 264 MB spilled; hybrid 10,455 -> 11,214 MB, 178 -> 279 MB) and load 15-30 s slower. Both still decoded at full speed at 32K; the setup's tune stage does not count it.
 - Answers can differ slightly from runs without MTP: a pair of tokens is computed in one batch, which rounds differently than one at a time.
+- **Superseded the same day:** these ran at 4 CPU layers. At the new default of 1 (next section) the MTP block no longer fits beside the experts: it needs 4 CPU layers (`CpuMoeMtp`), and against 1 CPU layer without MTP it gives code +6% and stories -12% with corrections off (69.1 / 57.3 against 65.2 / 65.1), and -15% at r = 3 (41.6 / 41.8 against 48.8 / 50.1). The option stays, off by default.
+
+### Qwen4: CPU layers, prediction, per-layer r and the GPU, 4 Dec
+
+Four follow-ups to the first Qwen4 runs, on the plain UD-IQ2_XXS file unless noted, at 32K with a q8_0 cache. Decode speeds are the second of two server requests (`refrigerator` prompt, 400 tokens, greedy); KL as in "Qwen4-35B-A3B".
+
+**Fewer CPU layers (the largest gain).** Qwen4's context cache is small (10 attention layers, 2 KV heads), so 16K with f16 and 32K with q8_0 need about the same VRAM, and both leave room for more expert layers than the 4 used so far. On the B580 the server stayed at full speed up to about 11.25 GB of dedicated VRAM; past that decode fell by a third to a half.
+
+| r = 3 | GPU | Decode | KL |
+| --- | --- | --- | --- |
+| 4 CPU layers | 10,514 MB | 43.4-43.6 | 0.0818 |
+| 2 CPU layers | 10,927 MB | 47.5 | |
+| 1 CPU layer | 11,150 MB | **50.1** | **0.0775** |
+| 0 CPU layers (16K, f16) | 11,277 MB | 42.6 | |
+| hybrid, 8 CPU layers | 10,455 MB | 34.3 | 0.071 |
+| hybrid, 4 CPU layers | 11,258 MB | **39.8** | |
+| hybrid, 3 CPU layers | 11,465 MB | 37.0 | |
+
+At 16K with an f16 cache: 43.8 (4 layers), 46.0 (3), 48.3 (2), 51.2 (1). Through `run-kt-server.ps1` with a 7K prompt, then a 21K context, then a short question, 1 CPU layer against 4 decoded 43.8 / 37.9 / 51.0 against 40.1 / 35.0 / 45.6 tokens/s, and took prompts at 892 against 543 tokens/s; the hybrid at 4 against 8 layers 36.8 / 32.3 / 41.2 against 33.0 / 29.6 / 36.5. One CPU layer also corrects three more layers, so KL falls 5%. Uncorrected, llama-bench decoded 72 tokens/s at 1 CPU layer (60.4 at 4). `kt-config-qwen4.json` now has `CpuMoe` 1 and `kt-config-qwen4-hybrid.json` 4; the setup's tune stage starts its search at 1 for the plain file, so it finds this on its own. With the MTP block (0.75 GB) the server needs `CpuMoeMtp`: 4 and 8 (1 or 2 layers with MTP took 11.7-11.9 GB and decoded at 18-35).
+
+**Prediction and IQ4_XS correction experts (no gain).**
+
+- Qwen4 has no plain norm in front of its router (its input is a gated mix of 4 hyper-connection streams), so the predictor ran without the norm rescaling it uses on Qwen3.5. Rescaling by the streams' mean `hc_ffn_norm` (`LLAMA_KT_HC_NORM`, on by default) raised the predicted share from 59.8% to 60.4%; predicting 4 or 5 experts instead of 3 changed nothing (43.6 and 43.4 tokens/s). The CPU idles 232 us between layers, so prefetch has time; the limit is the CPU's gate/up and down work itself (90-106 and 49-66 us per layer).
+- Q4_K_M's experts requantized to IQ4_XS (`llama-quantize --allow-requantize --tensor-type ffn_*_exps=iq4_xs`, 19.5 instead of 23.7 GB) cut the RAM they take from 18.8 to 15.8 GB, but decoded slower (41.5 against 43.6: the IQ4_XS CPU kernel does more work per byte) at higher KL (0.0865 against 0.0818). Not used.
+
+**Per-layer r (small).** `LLAMA_KT_R_LAYERS` (`run-kt-server.ps1 -RLayers`, Qwen4 build only) sets r per layer:
+
+| r per layer | Corrections per token | KL | Decode |
+| --- | --- | --- | --- |
+| 3 everywhere (layers 4-39) | 108 | 0.0818 | 43.4-43.6 |
+| 4 in 4-11, 3 in 12-31, 2 in 32-39 | 108 | 0.0818 | |
+| 4 in 4-15, 3 in 16-27, 2 in 28-39 | 108 | 0.0803 | |
+| 5 in 4-9, 3 in 10-33, 1 in 34-39 | 108 | 0.0823 | |
+| 2 in 28-39 | 96 | 0.0832 | 44.6 |
+| 1 in 24-39 | 76 | 0.0877 | 45.7 |
+
+Moving corrections to the early layers at the same total is within noise (the KL error is about 0.003). Fewer in the late layers trades evenly: 2% more KL for 3% speed, 7% for 5%. The default stays r = 3 everywhere.
+
+**The GPU (no gain).** The Vulkan timer (`run-b580-profile.ps1`, 1 CPU layer, uncorrected) counted 2,207 GPU operations and 15.5 ms per token: dense matrix products 6.9 ms (Q6_K at 54% of the card's bandwidth, the Q8_0 hyper-connection products at 33-41%), expert products 2.5 ms (IQ2_S downs 32 us per call), and about 1,200 small operations 4.5 ms. The hyper-connection ops already run fused (`DSV4_HC_PRE`, `DSV4_HC_POST`, 3.3-3.5 us each). Three things were tried:
+
+- **The hc_post gate fusion did not fire:** Unsloth's file merges each block's `hc_*_down` and `hc_*_inject` into one tensor, so the graph scaled the merged product and the scale -> sigmoid -> scale -> hc_post pattern the Vulkan backend fuses was broken, leaving 80 sigmoids and 80 scales per token. Scaling the inject rows in `build_hc_combine` instead made it fire (2,047 operations), but decode was the same, 71.7-72.0 against 71.7-71.9 tokens/s: without the timer's barriers these small operations overlap. Reverted.
+- **Rows per workgroup** of the one-token K-quant and legacy-quant kernels (1, 2 or 4 instead of Intel's defaults): 70.5-71.7 against 71.6-71.9. The defaults stay.
+- **Q2_K in place of the IQ2_XS/IQ2_S experts** would save about 0.7 ms per token in layers 24-39 by the kernel times, but adds about 0.2 GB of VRAM, one more CPU layer, which costs about as much. Not built.
 
 ## Not covered yet
 
@@ -859,7 +902,7 @@ Qwen4's MTP block (`blk.40`, Q4_K in both the IQ2 and the hybrid file, 0.49 GB) 
 - **Uploads alongside compute:** each layer's expert copies finish before its compute starts. Copying the next layer's experts during compute would hide most of the GPU's 0.8 s per 2,048-token batch, but llama.cpp's scheduler reuses the memory of one layer's copies for the next.
 - **Several sequences per ubatch:** the harness decodes one sequence at a time. Four sequences in one ubatch crashed this llama.cpp build on Vulkan with the prototype off as well.
 - **Benchmarks:** MMLU-Pro ran on all configurations (1,400 questions); separating exact prompts with and without decode corrections needs the full 12,032 questions (about 25 hours per configuration at r3x's pace). GPQA Diamond and LiveCodeBench are not downloaded; longer answers (code, reasoning) may show what MMLU-Pro does not.
-- **r = 3 on the faster GPU:** the CPU's corrections now cost 3.6 ms per token at r = 3. Per-layer r (more corrections in the early layers), a cheaper prediction, or IQ4_XS Q4 experts (13% fewer bytes) are the levers; more GPU work does not help r = 3.
+- **r = 3 on the faster GPU:** the CPU's corrections now cost 3.6 ms per token at r = 3. Per-layer r (more corrections in the early layers), a cheaper prediction, or IQ4_XS Q4 experts (13% fewer bytes) are the levers; more GPU work does not help r = 3. On Qwen4 none of the three helped (4 Dec, "Qwen4: CPU layers, prediction, per-layer r and the GPU").
 - **Fewer small GPU operations:** merging the router with the shared expert's gate, the shared expert's gate and up, and the two 32-row linear-attention projections (about 0.3-0.4 ms per token, for the coarse tier and r = 2).
 - **SYCL events:** no SYCL runtime is installed.
 

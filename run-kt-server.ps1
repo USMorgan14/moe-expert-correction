@@ -17,7 +17,8 @@ Close LM Studio first. Stop the server with Ctrl+C.
 .\run-kt-server.ps1 -Config .\kt-config-qwen3-instruct.json   # another model's tuned settings (setup-kt.ps1 -Model)
 .\run-kt-server.ps1 -Ubatch 2048   # prompts ~1.8x faster, ~0.4 GB more VRAM
 .\run-kt-server.ps1 -Ubatch 16     # prompts corrected too, but only ~130 prompt tokens/s
-.\run-kt-server.ps1 -Config .\kt-config-qwen4.json -Mtp -R 0   # Qwen4 with MTP drafts: ~23% faster on code
+.\run-kt-server.ps1 -Config .\kt-config-qwen4.json -Mtp -R 0   # Qwen4 with MTP drafts: ~6% faster on code, slower prose
+.\run-kt-server.ps1 -Config .\kt-config-qwen4.json -RLayers '28-39:2'   # r = 2 in the last 12 layers: ~3% faster, KL +2%
 
 .NOTES
 Prompts are processed in batches of -Ubatch tokens. The prototype corrects batches of up to 16 tokens (48 with
@@ -44,6 +45,12 @@ with the current one. Measured 4 Dec on the B580 at 32K, 400 greedy tokens: code
 (90% of drafts accepted), 38.1 -> 41.2-41.8 with r = 3; prose 56.7 -> 57.3 and 43.3 -> 41.8. Each token of the checked pair
 gets its own CPU corrections, which takes back most of the gain at r = 3. Drafting 2-3 tokens was no faster (the GPU reads
 the experts of every drafted token), and --spec-draft-p-min slowed decoding at every threshold tried.
+Those were at 4 CPU layers. Qwen4's settings files now keep 1 CPU layer (hybrid 4), and the MTP block's 0.75 GB moves
+3 more layers to the CPU (CpuMoeMtp), so against the default -Mtp gives code +6% and prose -12% with corrections off,
+and -15% at r = 3: leave it off unless you run uncorrected code generation.
+-RLayers sets r per layer (LLAMA_KT_R_LAYERS, the Qwen4 build only; the Qwen3.5 build ignores it). On Qwen4, moving
+corrections from late to early layers at the same total did not lower KL; fewer in the late layers trades a little:
+'28-39:2' KL +2% for ~3% speed, '24-39:1' KL +7% for ~5%.
 #>
 param(
     [int]$R = 3,
@@ -69,6 +76,8 @@ param(
     [switch]$Mtp,   # speculative decoding with the model's own MTP layer (Qwen4; see .NOTES)
     [int]$MtpDraft = 1,   # tokens drafted per step: 1 is fastest on the B580 (2-3 make the GPU read too many experts)
     [switch]$CanMtp,   # set by the settings file when the model has an MTP layer and its llama.cpp supports it
+    [string]$RLayers = '',   # r per layer, e.g. '4-11:4,12-39:3' (LLAMA_KT_R_LAYERS); -R still sets the rest and must be > 0
+    [int]$CpuMoeMtp = -1,   # the settings file's CPU layers with -Mtp (its block takes ~0.75 GB of VRAM); -CpuMoe on the command line wins
     [string]$Bin = 'E:\llama.cpp-killtests\build-vulkan\bin',
     [string]$Model = 'D:\llm-models\killtests\Qwen3.5-35B-A3B-UD-IQ2_XXS-Q2_K-downs-merged.gguf',
     [string]$Q4 = 'D:\llm-models\unsloth\Qwen3.5-35B-A3B-GGUF\Qwen3.5-35B-A3B-Q4_K_M.gguf'
@@ -88,6 +97,13 @@ if (Test-Path $cfgPath) {
     }
 }
 foreach ($p in (Join-Path $Bin 'llama-server.exe'), $Model, $Q4) { if (-not (Test-Path $p)) { throw "Not found: $p" } }
+if ($R -le 0) { $RLayers = '' }
+if ($Mtp -and -not $CanMtp) {
+    Write-Warning 'This model has no MTP layer (or its llama.cpp cannot use it): -Mtp is ignored'
+    $Mtp = $false
+}
+# the MTP block needs room on the GPU: past ~11.25 GB the B580 decoded at half speed (4 Dec)
+if ($Mtp -and $CpuMoeMtp -gt $CpuMoe -and -not $PSBoundParameters.ContainsKey('CpuMoe')) { $CpuMoe = $CpuMoeMtp }
 if (Get-Process -Name 'LM Studio' -ErrorAction SilentlyContinue) { throw "Close LM Studio first: it holds VRAM" }
 . (Join-Path $PSScriptRoot 'kt-device.ps1')
 $Device = Resolve-KtDevice $Bin $Device   # by name, not position: Windows can renumber the GPUs
@@ -101,6 +117,7 @@ if ($R -gt 0) {
     $env:LLAMA_KT_THREADS = "$Threads"
     $env:LLAMA_KT_LAYERS = "$CpuMoe-1023"   # layers 0..CpuMoe-1 run their experts on the CPU and stay coarse
     $env:LLAMA_KT_PREFETCH = '2'        # read the Q4 experts into RAM before serving
+    if ($RLayers) { $env:LLAMA_KT_R_LAYERS = $RLayers } else { Remove-Item Env:LLAMA_KT_R_LAYERS -ErrorAction SilentlyContinue }
     if ($GateMin -gt 0) { $env:LLAMA_KT_R_MIN = '2'; $env:LLAMA_KT_GATE_MIN = "$GateMin" }
     else { Remove-Item Env:LLAMA_KT_R_MIN, Env:LLAMA_KT_GATE_MIN -ErrorAction SilentlyContinue }
     if ($Ubatch -gt 16 -and $Ubatch -le 48) { $env:LLAMA_KT_MAX_T = "$Ubatch" }   # correct prompt batches up to 48 tokens
@@ -131,10 +148,6 @@ if (-not $NoMask) { $srvArgs += @('--cpu-mask', $CpuMask, '--cpu-strict', '1') }
 if ($NoThinking) { $srvArgs += @('--reasoning', 'off') }
 if ($CacheType -ne 'f16') { $srvArgs += @('-ctk', $CacheType, '-ctv', $CacheType) }
 if ($TensorOverride) { $srvArgs += @('-ot', $TensorOverride) }
-if ($Mtp -and -not $CanMtp) {
-    Write-Warning 'This model has no MTP layer (or its llama.cpp cannot use it): -Mtp is ignored'
-    $Mtp = $false
-}
 if ($Mtp) { $srvArgs += @('--spec-type', 'draft-mtp', '--spec-draft-n-max', "$MtpDraft") }
 if ($McpConfig) {
     if (-not (Test-Path $McpConfig)) { throw "Not found: $McpConfig" }
@@ -142,6 +155,8 @@ if ($McpConfig) {
 }
 $exact = if ($ExactPrompt) { "; prompt batches of $ExactMin+ tokens use the Q4 experts" } else { '' }
 if ($Mtp) { $exact += "; MTP drafts $MtpDraft token(s) ahead" }
+if ($RLayers) { $exact += "; per-layer r $RLayers" }
+$exact += "; $CpuMoe CPU layers"
 Write-Host "Correcting r = $R experts per layer$exact; chat at http://127.0.0.1:$Port once the model has loaded"
 & (Join-Path $Bin 'llama-server.exe') @srvArgs
 

@@ -78,8 +78,9 @@ $Profiles = @{
 }
 # Qwen4-35B-A3B (qwen4exp) needs llama.cpp 7a7142b. Its GGUFs come in two parts: part 2 of both is the same 11.5 GB per-layer
 # embedding, which stays in RAM (-ot per_layer_token_embd=CPU, mmap); the corrections read Q4_K_M's part 1 only. KvKB is
-# for the q8_0 cache it runs with (10 attention layers). Measured 4 Dec on the B580 at 32K: qwen4 4 CPU layers, r = 3
-# 36.8-39.7 tokens/s, KL 0.082; qwen4-hybrid 8 CPU layers, 34.0 tokens/s, KL 0.071 (LAB-NOTES, "Qwen4-35B-A3B").
+# for the q8_0 cache it runs with (10 attention layers). Measured 4 Dec on the B580 at 32K, r = 3: qwen4 at 1 CPU layer
+# 48.8-51.0 tokens/s, KL 0.078 (4 layers: 43.6, KL 0.082); qwen4-hybrid at 4 CPU layers 39.8-41.2 (8 layers: 34-36.5,
+# KL 0.071) (LAB-NOTES, "Qwen4-35B-A3B" and "Qwen4: CPU layers, prediction, per-layer r and the GPU").
 $q4Common = @{ Title = 'Qwen4-35B-A3B'; Repo = 'unsloth/Qwen4-35B-A3B-GGUF'; Arch = 'qwen4exp'; Llama = 'qwen4'
     Coarse = 'Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf'; CoarseBytes = 11876524128
     Embed = 'Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf'; EmbedBytes = 11520258240
@@ -88,8 +89,9 @@ $q4Common = @{ Title = 'Qwen4-35B-A3B'; Repo = 'unsloth/Qwen4-35B-A3B-GGUF'; Arc
     Layers = 40; ExpertGB = 0.24; KvKB = 11; Q4ExpertGB = 0.505; Q4OtherGB = 2.95; MBPerExpert = 1.97; GpuMs = 16
     OffGpuGB = 1.05   # in part 1 but never on the GPU: the CPU-side token embedding and the MTP block's experts
     Think = 'both'; CacheType = 'q8_0'; TensorOverride = 'per_layer_token_embd=CPU'; LoadMode = 'mmap'; NoExact = $true
-    # run-kt-server.ps1 -Mtp loads the MTP block too: about 0.75 GB more VRAM (tuned for without it; both files still fit at 32K on the B580)
-    CanMtp = $true }
+    # run-kt-server.ps1 -Mtp loads the MTP block too: about 0.75 GB more VRAM, so configure adds CpuMoeMtp (4 Dec on the B580,
+    # measured: plain 1 CPU layer, 4 with MTP; hybrid 4, 8 with MTP). Past ~11.25 GB of the B580's VRAM decode halves.
+    CanMtp = $true; MtpGB = 0.75 }
 $Profiles['qwen4'] = $q4Common.Clone()
 $Profiles['qwen4'].Out = $q4Common.Coarse; $Profiles['qwen4'].OutGB = 11.88; $Profiles['qwen4'].Recipe = 'none'
 $Profiles['qwen4-hybrid'] = $q4Common.Clone()
@@ -551,7 +553,11 @@ function Invoke-Configure {
     if ($P.TensorOverride) { $cfg.TensorOverride = $P.TensorOverride }
     if ($P.LoadMode) { $cfg.LoadMode = $P.LoadMode }
     if ($P.NoExact) { $cfg.NoExact = $true }   # Qwen4 has no exact-Q4 prompt path yet
-    if ($P.CanMtp) { $cfg.CanMtp = $true }     # the model's MTP layer works with run-kt-server.ps1 -Mtp
+    if ($P.CanMtp) {
+        $cfg.CanMtp = $true     # the model's MTP layer works with run-kt-server.ps1 -Mtp
+        # with -Mtp the block and its draft context take MtpGB of VRAM, so that many more layers' experts move to the CPU
+        $cfg.CpuMoeMtp = [int][math]::Min($P.Layers, $t.cpuMoe + [math]::Ceiling($P.MtpGB / $P.ExpertGB))
+    }
     # kt-config-<model>.json for this model (run-kt-server.ps1 -Config), and kt-config.json, the launcher's default: the last configured
     $path = Join-Path $here "kt-config-$Model.json"
     $cfg | ConvertTo-Json | Set-Content -Path $path -Encoding UTF8

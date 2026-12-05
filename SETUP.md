@@ -9,8 +9,8 @@ These steps rebuild the setup on a Windows PC: llama.cpp with the synchronous-co
 | `qwen35` (default) | Qwen3.5-35B-A3B | 32.7 GB | Thinking on or off (`-NoThinking`). Only 10 of its 40 layers keep a context cache, so long contexts are cheap |
 | `qwen3-instruct` | Qwen3-30B-A3B-Instruct-2507 | 28.9 GB | Never thinks. All 48 layers keep a cache (3 GB at 32K), so more layers stay on the CPU at long contexts |
 | `qwen3-thinking` | Qwen3-30B-A3B-Thinking-2507 | 28.9 GB | Always thinks; same layout as Instruct |
-| `qwen4` | Qwen4-35B-A3B | 47.1 GB | Unsloth's 2-bit file as it is. Its 11.5 GB per-layer embedding stays in RAM, so with corrections the server fills about 24 GB of RAM. KL 0.082 at r = 3 (Qwen3.5: 0.021) |
-| `qwen4-hybrid` | Qwen4-35B-A3B | same files | The 2-bit experts with Q4_K_M's other weights: KL 0.071 (measured with 8 CPU layers), about 8% slower; 13 GB more on disk. The tested PC tuned to 5 CPU layers, r = 3, 34-42 tokens/s |
+| `qwen4` | Qwen4-35B-A3B | 47.1 GB | Unsloth's 2-bit file as it is. Its 11.5 GB per-layer embedding stays in RAM, so with corrections the server fills about 24 GB of RAM. On the tested PC 1 CPU layer, r = 3: 49-51 tokens/s, KL 0.078 (Qwen3.5: 0.021) |
+| `qwen4-hybrid` | Qwen4-35B-A3B | same files | The 2-bit experts with Q4_K_M's other weights: KL 0.071 (measured with 8 CPU layers), about 20% slower; 13 GB more on disk. The tested PC runs it at 4 CPU layers, r = 3, 40-41 tokens/s |
 
 Source and build are shared by the Qwen3.5 and Qwen3 models; the Qwen4 models need a newer llama.cpp and get their own copy (`kt-install\llama.cpp-qwen4`, about 20 more minutes). Each model has its own download, derived file, tuning and settings file (`kt-config-<model>.json`). Run the setup once per model.
 
@@ -67,7 +67,8 @@ The setup runs in stages and can be rerun; finished stages are skipped:
 .\run-kt-server.ps1                 # chat at http://127.0.0.1:8080, with the last configured model's settings
 .\run-kt-server.ps1 -Config .\kt-config-qwen3-instruct.json   # a particular model
 .\run-kt-server.ps1 -NoThinking     # no thinking block
-.\run-kt-server.ps1 -Config .\kt-config-qwen4.json -Mtp   # Qwen4: its MTP layer drafts the next token (code 8-12% faster at r = 3, 23% with -R 0)
+.\run-kt-server.ps1 -Config .\kt-config-qwen4.json -Mtp -R 0   # Qwen4: its MTP layer drafts the next token (needs 3 more CPU layers; code ~6% faster, prose slower, r = 3 slower)
+.\run-kt-server.ps1 -Config .\kt-config-qwen4.json -RLayers '28-39:2'   # Qwen4: r = 2 in the last 12 layers, ~3% faster at 2% more KL
 .\test-kt-server.ps1 -Stop          # speed after a short and a long prompt
 ```
 
