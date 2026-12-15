@@ -1,0 +1,20 @@
+{
+  "max_tokens": 8192,
+  "timeout_s": 1200,
+  "log": "logs/handoffs.jsonl",
+  "workers": {
+    "senior": {
+      "url": "http://127.0.0.1:8080",
+      "slots": 2,
+      "description": "Qwen4-35B-A3B on the main PC (B580, later B580 + B50). Implements functions and files, writes tests, first-pass reviews.",
+      "max_tokens": 8192
+    },
+    "junior": {
+      "url": "http://192.168.8.145:8090",
+      "key_file": "worker-key.txt",
+      "slots": 1,
+      "description": "Qwen3.5-9B on the RTX 4060 PC. Fast and small: docstrings, boilerplate, summaries, log parsing.",
+      "max_tokens": 6144
+    }
+  }
+}

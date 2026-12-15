@@ -17,7 +17,8 @@ param(
     [string]$Build = '',
     [string]$Targets = 'llama-server llama-bench llama-cli',
     [switch]$Clean,
-    [switch]$Tests
+    [switch]$Tests,
+    [string]$CMakeArgs = ''   # extra configure options, e.g. '-DGGML_RPC=ON' for llama-server --rpc and ggml-rpc-server
 )
 $ErrorActionPreference = 'Stop'
 if (-not $Build) { $Build = Join-Path $Src 'build-vulkan' }
@@ -34,7 +35,8 @@ Write-Host "Vulkan SDK:    $($sdk.FullName)"
 if ($Clean -and (Test-Path $Build)) { Remove-Item -LiteralPath $Build -Recurse -Force }
 
 $cores = [Environment]::ProcessorCount
-$cfg = "cmake -S `"$Src`" -B `"$Build`" -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=ON -DGGML_NATIVE=ON -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=$(if ($Tests) { 'ON' } else { 'OFF' })"
+$cfg = "cmake -S `"$Src`" -B `"$Build`" -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=ON -DGGML_NATIVE=ON -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=$(if ($Tests) { 'ON' } else { 'OFF' }) -DCMAKE_EXE_LINKER_FLAGS=/STACK:16777216 $CMakeArgs"
+# a 16 MB main-thread stack: Windows' default 1 MB overflowed (0xC00000FD) loading Qwen4 with --rpc (5 Dec)
 $bld = "cmake --build `"$Build`" --config Release -j $cores --target $Targets"
 # vcvars64.bat breaks on PATH entries with stray quotes, so the build starts from a minimal PATH.
 $minPath = @("$env:SystemRoot\System32", $env:SystemRoot, "$env:SystemRoot\System32\Wbem", "$env:SystemRoot\System32\WindowsPowerShell\v1.0")

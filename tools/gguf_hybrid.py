@@ -33,7 +33,17 @@ def main():
     ap.add_argument('high', help='the higher-precision file for everything else (e.g. Q4_K_M)')
     ap.add_argument('out')
     ap.add_argument('--gguf-py', default='E:/llama.cpp-qwen4/gguf-py')
+    ap.add_argument('--high-expert-layers', default='',
+                    help="layers whose routed experts also come from HIGH, e.g. '26-39' or '0,30-39': exact layers for "
+                         'a second GPU (llama-server --rpc), which the CPU does not correct')
+    ap.add_argument('--experts-only', action='store_true',
+                    help="take only --high-expert-layers' experts from HIGH; keep LOW's other tensors")
     a = ap.parse_args()
+    hi_layers = set()
+    for part in filter(None, a.high_expert_layers.split(',')):
+        lo, _, hi = part.partition('-')
+        hi_layers.update(range(int(lo), int(hi or lo) + 1))
+    layer_of = re.compile(r'^blk\.(\d+)\.')
     gguf = load_gguf(a.gguf_py)
 
     low = gguf.GGUFReader(a.low)
@@ -50,8 +60,12 @@ def main():
         vtype = field.types[0]
         sub = field.types[-1] if vtype == gguf.GGUFValueType.ARRAY else None
         writer.add_key_value(field.name, field.contents(), vtype, sub_type=sub)
-    writer.add_key_value('general.kt_hybrid', 'routed experts from %s; other tensors from %s'
-                         % (os.path.basename(a.low), os.path.basename(a.high)), gguf.GGUFValueType.STRING)
+    note = 'routed experts from %s; other tensors from %s' % (os.path.basename(a.low), os.path.basename(a.high))
+    if a.experts_only:
+        note = 'all tensors from %s' % os.path.basename(a.low)
+    if hi_layers:
+        note += '; routed experts of layers %s from %s' % (a.high_expert_layers, os.path.basename(a.high))
+    writer.add_key_value('general.kt_hybrid', note, gguf.GGUFValueType.STRING)
 
     chosen, swapped, delta = [], 0, 0
     low_names = set()
@@ -59,7 +73,10 @@ def main():
         low_names.add(t.name)
         src = t
         h = high.get(t.name)
-        if not EXPERT.search(t.name) and h is not None:
+        m = layer_of.match(t.name)
+        expert = EXPERT.search(t.name) is not None
+        take = (expert and m is not None and int(m.group(1)) in hi_layers) or (not expert and not a.experts_only)
+        if take and h is not None:
             if [int(x) for x in h.shape] != [int(x) for x in t.shape]:
                 sys.exit(f'{t.name}: shape {list(h.shape)} in {a.high}, {list(t.shape)} in {a.low}')
             if h.tensor_type != t.tensor_type:

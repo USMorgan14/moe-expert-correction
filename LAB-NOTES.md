@@ -894,6 +894,200 @@ Moving corrections to the early layers at the same total is within noise (the KL
 - **Rows per workgroup** of the one-token K-quant and legacy-quant kernels (1, 2 or 4 instead of Intel's defaults): 70.5-71.7 against 71.6-71.9. The defaults stay.
 - **Q2_K in place of the IQ2_XS/IQ2_S experts** would save about 0.7 ms per token in layers 24-39 by the kernel times, but adds about 0.2 GB of VRAM, one more CPU layer, which costs about as much. Not built.
 
+### Qwen4 across two PCs (RTX 4060 over RPC), 5 Dec
+
+A second PC (Ryzen 5 7600, 16 GB DDR5-5200, RTX 4060 8 GB, Windows 11) on the same wired gigabit switch runs `ggml-rpc-server` from the same 7a7142b tree, built with Vulkan (`build-llama.ps1 -CMakeArgs '-DGGML_RPC=ON'`; `rpc\make-rpc-package.ps1` and `rpc\start-rpc-server.ps1`). The main PC's llama-server takes the last `-RpcLayers` layers there; the expert correction stays on the B580's layers (it needs the GPU and the correcting CPU in one PC: the shader waits on the answer in BAR memory), so those layers get Q4_K experts instead (`tools\gguf_hybrid.py --high-expert-layers 28-39 --experts-only`: part 1 grows from 11.1 to 14.3 GB). MTP drafts and corrections both work with the split.
+
+Three things had to be fixed first:
+
+- **Stack overflow (0xC00000FD)** loading Qwen4 with `--rpc`: Windows' 1 MB main-thread stack. The build now links with `/STACK:16777216`.
+- **The output head followed the last layer** to the 4060, so every token's 248K logits (about 1 MB) crossed the network: 29 tokens/s uncorrected. `run-kt-server.ps1` pins `^output` to the B580: 44.
+- **`-ts` counts Qwen4's MTP layer and the output head** (42 slots), so `-ts 39,1` put no layer on the 4060 and `28,12` put 11. The script now gives `Layers-N-0.5, N+NextN+1.5` (`NextN` 1 for Qwen4); the load log confirmed 298 MB (1 layer) and 3,412 MB (12) on RPC0.
+
+Decode, code prompt, 300 tokens, after the first request (uncorrected runs use the plain IQ2 file):
+
+| Setup | Interrupt moderation on | Off on both PCs |
+| --- | --- | --- |
+| B580 alone, uncorrected | 68 | |
+| 1 layer on the 4060, uncorrected | 41.3 | 45.8 |
+| 12 layers on the 4060, uncorrected | 45 | |
+| 12 Q4 layers on the 4060, r = 3, 0 CPU layers | 34-39 | 39 (prose 36) |
+| B580 alone, r = 3, 1 CPU layer | 50-53 | |
+| 12 Q4 layers, r = 3, with `-Mtp` (11 layers on RPC) | 27-33 | |
+
+**The cost is a fixed price per token for crossing the network**, not the 4060's work: one remote layer added 9.5 ms per token (7 ms with interrupt moderation off on both Intel I219-V and the other PC's adapter), and moving 11 more layers there made decode slightly faster, so the 4060 runs a layer at least as fast as the B580 under Vulkan. A CUDA rpc-server would therefore gain little. The two GPUs run one after the other, so the split cannot beat the B580 alone; what it buys is 12 exact Q4 layers (KL not measured) and VRAM on the B580. One 10-minute window measured 14 tokens/s on the B580 alone with both builds; a control afterwards gave 68, so those runs were discarded as disturbed.
+
+### local-team: Claude as project manager, 6 Dec
+
+`team/local_team_mcp.py` is a standard-library MCP server that gives Claude Code `list_workers`, `delegate` and `delegate_parallel` over the workers' OpenAI-compatible APIs (see `team/README.md`). Against mock servers it ran four 1-second jobs on a 2-slot worker in 2.0 s, queued the rest per slot, flagged a cut-off answer, reported a wrong key (HTTP 401), a down worker and an unknown worker as tool errors, and kept the key out of its log. Against Qwen4 on the B580 (`kt-config-qwen4.json`, r = 3) two parallel jobs came back correct.
+
+**Speed was 13.5 tokens/s with one slot or two**, because the server's GPU memory overflowed into system RAM: 743 MB with `-Parallel 2 -Context 32768`, 411 MB with two slots at 16K and 503 MB with one slot at 32K (the GPU Process Memory counters' shared usage). The KV cache barely matters (90 MB between those runs); the overflow comes from the other programs holding the B580's memory that day (Windows' compositor 1.2 GB, plus the browser and Steam), the same failure as the 12 tok/s run on 3 Dec. The 4 Dec speeds (50-53 at r = 3) need roughly 0.5 GB more free VRAM than this desktop left; the B50's 16 GB removes the problem for the senior worker. The 4060 worker was not running, so the junior was only seen as `down`.
+
+### Magnitude 0.3.28 against llama.cpp on the B580, 12 Dec
+
+Magnitude (github.com/magnitudedev/magnitude, Apache-2.0) is a Rust engine that keeps the most-used experts in VRAM, the next tier in RAM and the rest on the SSD. It found the B580 through Vulkan and lists `qwen4exp` as supported, and it read the existing Unsloth files in place (`models folders add`). Installed from the signed CLI-only archive (SHA-256 checked) into `%USERPROFILE%\.magnitude` and `%LOCALAPPDATA%\Programs\Magnitude CLI`, without touching PATH; automatic updates off. 32K context, no drafter, thinking off, greedy, two 400-token answers (code and story) per run through the same client script, decode tokens/s:
+
+| Engine | File | Decode | Magnitude's own estimate |
+| --- | --- | --- | --- |
+| Magnitude | UD-Q4_K_M (38% of experts in VRAM, rest from RAM) | 1.7 | ~20 |
+| Magnitude | UD-IQ2_XXS | 4.9 (one 120-token answer) | ~17 |
+| llama.cpp + correction, r = 3 | UD-IQ2_XXS + Q4 experts | 13.4-14.0 | |
+| llama.cpp, r = 0 | UD-IQ2_XXS | 14.4-14.6 | |
+
+- **A disturbed run.** dwm.exe reported 6.2 GB of the B580 (1.2 GB on 6 Dec), with Sunshine running, and llama.cpp spilled 0.25 GB with 1 CPU layer: it ran at the 13-14 tokens/s of the 6 Dec spill instead of 37-58. Both engines ran under the same conditions, one after the other, with the PC otherwise idle.
+- **Magnitude was 3-8x slower than llama.cpp and 4-12x below its own estimate.** During its decode the GPU's compute engine sat at about 5%, the CPU at 3%, and nothing was read from disk: its 15 GB of experts in shared (host) memory were read by the GPU over PCIe 3.0 x8, which looks like the bottleneck. Prompt reading was also slow (3-11 tokens/s against 14-33).
+- Not tested: its DFlash2 drafter (a separate 790 MB download) and an undisturbed B580. On this hardware it gives no reason to leave llama.cpp; it could be retried once it supports two GPUs, where the B50 would hold what it now streams.
+
+### Agent harnesses in a WSL sandbox: Hermes Agent and OpenCode, 12-13 Dec
+
+Both ran in `hermes-sandbox`, a separate WSL2 distro imported from Microsoft's Ubuntu 24.04 image (SHA-256 checked) into `E:\wsl\hermes-sandbox`. Its `/etc/wsl.conf` turns off drive mounting and Windows interop, and the agents run as user `agent`, who cannot use sudo, so they see no Windows drives and cannot start Windows programs. The model was Qwen3.5-9B UD-Q4_K_XL (LM Studio folder) on the B580 through the Qwen4 build's llama-server: 64K context, one slot, `--jinja`, flash attention, listening only on the WSL adapter (172.21.0.1:8081) with an API key; a Windows firewall rule (`hermes-sandbox-llama`) allows only 172.21.0.0/20 to that port. Inside the sandbox both agents could run any command without asking: the sandbox is the boundary.
+
+Same task, same wording, fresh folder, 30-minute limit: write `roman.py` (`to_roman`, `from_roman`, 1-3999, ValueError for out-of-range or non-canonical numerals), write unittest tests (known values, round trip over 1-3999, invalid inputs), run them and fix the code until they pass. Afterwards the tests were rerun independently.
+
+| | Hermes Agent (installer script, 12 Dec) | OpenCode 2.5.1 (13 Dec) |
+| --- | --- | --- |
+| Result | Hit the 30-minute limit: 12 tests, 1 failure, 2 errors | All 9 of its tests pass |
+| Time | 1,916 s | about 630 s of model time |
+| Model calls | 42 | 33 |
+| Prompt tokens read (rest from the server's cache) | 70,366 at about 1,400 tokens/s | 24,688 at 1,128 tokens/s |
+| Tokens generated | 39,979 at 49.2 tokens/s | 31,796 at 52.6 tokens/s |
+| Edits that failed to apply | 2 | 1 |
+
+- **Hermes drifted.** It kept adding hand-written validation rules; each fix broke another case, and its last edits rejected valid numerals (`XLIV`, `XLI`) while still accepting a non-canonical one.
+- **OpenCode started the same way, then probed failures with small `python3 -c` snippets** and added the round-trip check (convert the result back and compare it with the input), which makes `from_roman` correct whatever the rules above it do. Independent checks: no mismatches over 1-3999; `XLIV`, `XLI`, `MCMXCIV` and `MMMCMXCIX` convert correctly; all 18 invalid strings tried (`IIII`, `IC`, `IXI`, `VV`, `MMMM`, `IL`, lowercase, empty and others) and 0, 4000 and -1 raise ValueError. Its own tests are thinner than Hermes's (9 against 12).
+- **Speed was not the limit** for either: a 9B model on the B580 reads prompts at over 1,000 tokens/s and generates at about 50. OpenCode's lighter prompt meant about a third as many fresh prompt tokens.
+- **Setup notes.** Hermes's installer needed `libatomic1` installed as root for its Node.js; it adds 43 skills and four messaging plugins. Hermes's approval modes only prompt for commands on its dangerous list, so outside a sandbox it would not ask before every command. OpenCode is one 128 MB binary (`opencode-linux-x64.tar.gz`, SHA-256 checked), configured in `~/.config/opencode/opencode.json` with an `@ai-sdk/openai-compatible` provider (bundled, nothing downloaded), auto-update, sharing and LSP off, and run with `opencode run --standalone --auto --archived --format json`; it can also set each tool to ask, allow or deny.
+- One run each with a 9B model: a strong hint, not a ranking. Not tried yet: more tasks, and Qwen4 on the B580 + B50.
+
+**LM Studio Bionic on the same task, 13 Dec.** Bionic is a Windows app, so it ran on the host, not in the sandbox: a new project on an empty folder (`E:\harness-test\roman-bionic`), the same model file served by a second llama-server on 127.0.0.1:8082 (no key, added to `external-api-models.json` as "Qwen3.5-9B (local llama-server, harness test)"; backup `.bak-20261213`), the same task wording except "the folder E:\harness-test\roman-bionic" for "the current directory" and `python` for `python3`. A new session's command approval defaults to **Auto Review** ("Agent reviews commands for you"); it was switched to **Ask every time** before sending, yet the first `python -m unittest -v` ran without a prompt, so the run was stopped and finished by the user by hand.
+
+| | Bionic 1.2.x |
+| --- | --- |
+| Result | All 36 of its own tests pass, but `from_roman` is wrong (below) |
+| Time | 12:59 to 13:22 (stopped once, finished by hand); about 1,280 s of model time |
+| Model calls | 81 |
+| Prompt tokens read | 111,922 at 1,460 tokens/s (its own instructions are about 7,750 tokens) |
+| Tokens generated | 58,855 at 48.9 tokens/s |
+
+- **It passes its own tests but accepts invalid numerals.** Like the others it hand-wrote validation rules; unlike OpenCode it never added the round-trip check. Valid numerals all convert (no mismatches over 1-3999; `XLIV`, `XLI`, `MCMXCIV` correct), but `IXI`, `VV`, `IIV`, `XM`, `LL`, `DD`, `XCX`, `CMC` and `IVI` are accepted. Of all 19,607 strings of 1-5 Roman letters, it accepts 5,795, of which 5,060 are not canonical; OpenCode's version accepts 735, all canonical.
+- **Its tests miss exactly those cases**: 36 tests, mostly listing invalid pairs (`IC`, `ID`, `VD`, ...) one by one, with none for repeated V/L/D or a pair followed by a larger letter.
+- Most expensive of the three: about 4.5 times OpenCode's fresh prompt tokens and almost twice its generated tokens, for a wrong answer.
+
+Ranking on this one task, same 9B model: OpenCode (correct, about 10 minutes), Bionic (tests pass but the code is wrong), Hermes (tests fail at the 30-minute limit). The checks that separated OpenCode from Bionic were mine, not the agents': a harness that only reports "tests pass" can hide a wrong answer, so local runs still need an independent check or a reviewer.
+
+**OpenCode with Qwen4 on the B580, 13 Dec.** Same sandbox, task, wording and checks; the server was `run-kt-server.ps1` with `kt-config-qwen4.json` (IQ2_XXS + Q4 correction, r = 3) at 32K, reached from the sandbox through two new options, `-ListenHost 172.21.0.1` and `-ApiKeyFile`. With the config's 1 CPU layer it spilled 503 MB into shared memory (Windows' compositor 0.93 GB and Chrome 0.24 GB of the B580) and decoded at 13.2 tokens/s; with `-CpuMoe 4` nothing spilled and a 250-token answer took 23 tokens/s, with about 0.3 GB of system RAM free. 60-minute limit (it was not needed).
+
+| | Qwen3.5-9B | Qwen4-35B-A3B, corrected |
+| --- | --- | --- |
+| Result | 9 of 9 tests pass, code correct | 9 of 9 tests pass, code correct |
+| Time | about 630 s of model time | about 2 minutes (events span 97 s) |
+| Model calls | 33 | 7 |
+| Prompt tokens read | 24,688 at 1,128 tokens/s | about 5,800 at 357 tokens/s |
+| Tokens generated | 31,796 at 52.6 tokens/s | about 3,400 at 34.9 tokens/s |
+| Edits that failed to apply | 1 | 0 |
+
+- **Qwen4 got it right first time.** It wrote `from_roman` around a single regular expression for canonical numerals (`^(M{0,3})(CM|CD|D?C{0,3})(XC|XL|L?X{0,3})(IX|IV|V?I{0,3})$`), so there were no hand-written rules to patch. Its only failure was its own test data (1984 written as `MCMXCIV`, which is 1994), which it spotted and fixed. Independent checks: no mismatches over 1-3999; of all 19,607 strings of 1-5 Roman letters it accepts exactly the 735 canonical ones; empty, lowercase, spaces, `MMMM`, 0, 4000, -1, `True` and `2.0` are rejected. One small bug: `$` also matches before a final newline, so `from_roman('X\n')` raises KeyError instead of ValueError (`\Z` would fix it).
+- **The 9x lower token count, not the speed, is what made it fast.** Qwen4 generates about a third slower here, but it needed a ninth of the tokens and a fifth of the calls. Decode was 35 tokens/s over the run against 23 for the first short answer.
+- One easy task: it shows Qwen4 at 32K on the B580 alone is usable with OpenCode when nothing else holds the GPU, not how it does on harder work.
+
+**Hermes with Qwen4 on the B580, 13 Dec.** Hermes refuses less than 64K of context (`MINIMUM_CONTEXT_LENGTH = 64_000` in `agent/model_metadata.py`), so the server ran at 65,536 with `-CpuMoe 6`: no spill (llama-server 10.6 GB of the B580, Windows' compositor 0.97 GB, Chrome 0.23 GB), two 250-token answers at 29 and 38 tokens/s, about 0.5 GB of system RAM free. Hermes's `model.default` was switched to `qwen4` (backup `~/.hermes/config.yaml.bak-9b`); same task and wording, 60-minute limit.
+
+| | Hermes + Qwen3.5-9B | Hermes + Qwen4 | OpenCode + Qwen4 (32K) |
+| --- | --- | --- | --- |
+| Result | 30-minute limit, tests failing | All 9 tests pass, code correct | All 9 tests pass, code correct |
+| Time | 1,916 s | 237 s | about 2 minutes |
+| Model calls | 42 | about 12 (23 tool calls) | 7 |
+| Prompt tokens read | 70,366 | about 12,400 at 411 tokens/s | about 5,800 |
+| Tokens generated | 39,979 | about 5,400 at 33.8 tokens/s | about 3,400 |
+
+- **Qwen4 used the round-trip check from the start** (parse, then `to_roman(total) != s` raises), the fix the 9B never found under Hermes. Independent checks: no mismatches over 1-3999; of all 19,607 strings of 1-5 Roman letters it accepts exactly the 735 canonical ones; `IIII`, `MMMM`, empty, lowercase, 0, 4000, -1, `True` and `2.0` are rejected. **One spec deviation:** it calls `s.strip()` first, so `' X'`, `'X '`, `'X\n'` and `'\tX'` return 10 instead of raising ValueError.
+- **The model mattered far more than the harness.** With the 9B, Hermes failed and OpenCode passed; with Qwen4 both pass, Hermes in about twice OpenCode's time and tokens (its larger prompt and more, smaller tool rounds).
+- Both Qwen4 runs fit on the B580 alone only with extra CPU expert layers (4 at 32K, 6 at 64K) and with system RAM nearly full; the B50 would remove both limits.
+
+**Bionic with Qwen4, 13 Dec.** Same server settings as the Hermes run (64K, `-CpuMoe 6`) but on 127.0.0.1:8083 without a key, a new Bionic entry "Qwen4-35B-A3B corrected (local llama-server, harness test)" (backup `.bak-20261213-qwen4`), a new session in the existing project (working folder `E:\harness-test`), and the task pointed at `E:\harness-test\roman-bionic-qwen4`. The session again defaulted to Auto Review; it was set to Ask every time, and the user watched and approved the commands.
+
+| | Bionic + 9B | Bionic + Qwen4 | Hermes + Qwen4 | OpenCode + Qwen4 |
+| --- | --- | --- | --- | --- |
+| Result | Tests pass, code wrong | All 7 tests pass, code correct | Correct (strips spaces) | Correct (KeyError on `'X\n'`) |
+| Time | about 21 min of model time | about 3.5 min (sent 14:09, last write 14:12:40) | 237 s | about 2 min |
+| Model calls | 81 | about 11 | about 12 | 7 |
+| Prompt tokens read | 111,922 | about 9,000 at 336 tokens/s | about 12,400 | about 5,800 |
+| Tokens generated | 58,855 | about 5,000 at 28 tokens/s | about 5,400 | about 3,400 |
+
+- **The cleanest of the three Qwen4 answers.** It parses, then converts back and compares (`to_roman(value) != t` raises), with no stripping. Independent checks: no mismatches over 1-3999; exactly the 735 canonical strings of 1-5 letters accepted; empty, lowercase, `' X'`, `'X '`, `'X\n'`, `'\tX'`, `MMMM`, 0, 4000, -1, `True` and `2.0` all rejected with ValueError. Its own tests are the thinnest (7).
+- **With Qwen4 all three harnesses solved the task in 2-4 minutes**, against 10 minutes, a wrong answer and a failure with the 9B. On this task the model decided the outcome; the harnesses differed only in tokens and time, OpenCode the leanest.
+
+**A harder task with Qwen4, 13 Dec.** A safe expression calculator: `evaluate(expr, variables)` with a given grammar (`+ - * / % ^`, right-associative `^` binding tighter than unary minus, int/float rules, `abs`/`sqrt`/`min`/`max`, variables) and a `CalcError` whose `pos` must point at the exact offending character for nine kinds of error; no `eval`/`exec`/`compile`/`ast`. The spec is in `TASK.md` in each folder; the prompt was only "Read TASK.md in <folder> and complete the task it describes. Work only in that folder." Grading is a hidden checker of 65 cases (37 values with result types, 27 error positions, the exception class) that the agents never saw; a reference implementation passes all 65. Server: Qwen4 corrected at 64K, `-CpuMoe 6`, 36-40 tokens/s once warm, nothing else holding the B580 beyond the compositor's 1.2 GB. OpenCode's model limit was raised to 64K/16K to match (backup `opencode.json.bak-32k`). Limit 60 minutes each.
+
+| | OpenCode + Qwen4 | Hermes + Qwen4 | Bionic + Qwen4 |
+| --- | --- | --- | --- |
+| Hidden tests | **65/65** | **65/65** | **65/65** |
+| Own tests | 38, all pass | 76, all pass | 29, all pass |
+| Time | 942 s (about 16 min) | 1,185 s (about 20 min) | about 9.5 min wall clock including approvals (sent 21:59, last write 22:08); about 7 min of model time |
+| Model calls | 14 | 16 | 10 |
+| Prompt tokens read | 9,867 | 42,102 | 10,171 |
+| Tokens generated | 29,808 at 32 tokens/s | 36,615 at 35 tokens/s | 12,650 at 33 tokens/s |
+| Banned constructs | none | none | none |
+
+- **All three got everything right**, including the traps (`-2^2`, `2^-2^2`, `-7%3`, `1e3`, `1.2.3`, `min(1,)`, `0^-1`). Hermes reported fixing four wrong expectations in its own tests, not in the code.
+- **Bionic was the leanest this time**: 10 calls and well under half the generated tokens of either sandbox harness. Why is not known: thinking stays on at our server whatever reasoning level Bionic sends, so it is more likely Bionic's prompt and tools, or chance in a single run. Not tested further.
+- **OpenCode beat Hermes again** on time and tokens (20% less time, a quarter of the prompt tokens). The order of the three is not stable across tasks: on the Roman numerals OpenCode was leanest. With one run each, the differences are cost, not correctness.
+- **Bionic asked before every command** on both Qwen4 runs (user's report), unlike the 9B run.
+
+## Arc Pro B50 added: full Q4 Qwen4 on two GPUs, 14 Dec
+
+The B50 (16 GB, 224 GB/s) went in beside the B580 (12 GB, 456 GB/s). llama.cpp sees both: Vulkan0 = B580 (11.3 GB free), Vulkan1 = B50 (15.4 GB free); same driver 32.0.101.9261. Windows reports both links as x1, which for Arc means the card's internal bridge, not the slot, so it says nothing about the real link.
+
+No correction is needed any more: the full Q4_K_M experts fit on the two cards, with only the 11.5 GB per-layer embedding in RAM. Stock llama-server from the Qwen4 build, no kill-test environment:
+
+```
+llama-server -m Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf -dev Vulkan0,Vulkan1 -ts 11,15 -ngl 99
+  -ot per_layer_token_embd=CPU -c 131072 -ctk q8_0 -ctv q8_0 -fa on --jinja -np 1 -t 7 -lm dio
+```
+
+`--no-mmap` does not exist in this build; `-lm dio` (read once) is the equivalent. With the default mmap the whole 33 GB file stays mapped and free RAM fell to 0.9 GB; with `-lm dio` it stays at 23 GB. Load takes about 55-65 s.
+
+| Setup | Decode, short context | Prompt reading | Memory |
+| --- | --- | --- | --- |
+| B580 alone, IQ2 + correction r=3 (`-CpuMoe 6`, 64K) | 36-40 tok/s | 340-410 tok/s | RAM 0.3-0.5 GB free; KL 0.082 from Q4 |
+| **B580 + B50, full Q4, 32K, mmap** | **41.9** | 805 tok/s (23K prompt), decode after it 29.7 | B580 10.1 GB, B50 13.1 GB; RAM 0.9 GB free |
+| **B580 + B50, full Q4, 128K, dio** | **43.0** | 517 tok/s on a 116,621-token prompt (3.8 min), decode after it 33.1 | B580 11.0 GB, B50 14.4 GB; RAM 22.9 GB free; no spill |
+| same + MTP draft 1 | 45.3-46.6 (+6%), acceptance 61-66% | 810 tok/s (11.6K) | spills 223 MB at 128K; use at 64K or not at all |
+
+- **Exact Q4 quality, faster than the corrected setup, four times the context, and the RAM back.** Correction is no longer needed for Qwen4 on this PC.
+- **Calculator task with OpenCode on two GPUs (64K):** 65/65 hidden tests, 40 own tests, 896 s, 18 calls, 28,483 tokens generated at 32.5 tok/s on average. That matches the corrected B580 run (942 s, 32.3 tok/s): over an agent run the context grows to 30K+, where decode drops to about 33-36 tok/s on either setup. The gain in agent work is the quality and the room, not the time.
+- Not tried: other `-ts` splits (the B580 has about 1 GB left at 128K, so little room to move layers onto the faster card), larger MTP drafts.
+- **`run-kt-server.ps1 -Config kt-config-qwen4.json -TwoGpu`** now starts this (new `-TwoGpu`, `-Device2` default B50, `-TensorSplit` default 11,15; 128K, no CPU layers and `-lm dio` unless given). Through the script, with its CPU mask: 43.0-43.1 tok/s decode, 1,075 prompt tok/s on 11.6K tokens, 23 GB RAM free.
+- **Context cache in system RAM (`-nkvo`), 128K: 3.2 tok/s decode** (against 43), 412 prompt tok/s (against 1,075), 2.8 tok/s after an 11.6K prompt. It freed only ~1.4 GB of VRAM (10.3 + 13.3 GB against 10.9 + 14.1): Qwen4's q8_0 cache is small. Not worth it.
+- **Harnesses on two GPUs (calculator task, 64K, `-TwoGpu`, 14 Dec):**
+
+| | OpenCode | Hermes | Bionic |
+| --- | --- | --- | --- |
+| Hidden tests | 65/65 | 65/65 | 65/65 |
+| Own tests | 60 | 62 | 43 |
+| Time | 898 s | 1,424 s | about 12 min of model time (715 s); about 14 min wall clock with approvals |
+| Model calls | 24 | 12 | 11 |
+| Prompt tokens read | 12,916 | 66,568 | 9,802 |
+| Tokens generated | 28,283 at 32.4 tok/s | 43,562 at 33.9 tok/s | 17,160 at 24.8 tok/s |
+
+  OpenCode's time matched its first two-GPU run (896 s). Hermes thought longer per call (54% more tokens than OpenCode). Bionic again wrote the fewest tokens, but its decode averaged only 24.8 tok/s (the others 32-34); the user was at the PC during its run and the dock was blipping, so that figure may be disturbed. With one run each, the order OpenCode < Bionic (model time) < Hermes is a hint, not a ranking.
+- **USB dock blips during prompt reading (user report, 14 Dec).** The dock on the PC drops briefly when the GPUs read long prompts; an external power supply for the dock did not help; Windows logged nothing (no WHEA, Kernel-Power or USB events; USB selective suspend already off). PSU: EVGA 750 GQ (80 Plus Gold). Timed test, two ~27K-token prompts per phase, user watching the dock:
+
+| Phase | Prompt speed | Dock |
+| --- | --- | --- |
+| 1. B580 alone, 2-bit, `-Ubatch 512` | 771-788 tok/s | **blipped** |
+| 2. B50 alone, 2-bit, 512 | 463-487 tok/s | clean |
+| 3. Both, full Q4, `-Ubatch 256` | 734-747 tok/s | clean |
+| 4. Both, full Q4, 512 | 785-792 tok/s | **blipped** |
+
+  The trigger is the B580 at full prompt-reading load, not the B50: smaller batches (lower power peaks) stopped it at a cost of about 5% prompt speed. Two runs per phase, so a strong hint rather than proof.
+- **Fix: `run-kt-server.ps1` now defaults to `-Ubatch 256`** (all modes; `-Ubatch 512` still available), and `LLM Server.exe` has a "Qwen4-35B-A3B full Q4 on both GPUs (B580 + B50)" entry (passes `-TwoGpu`, greys out Corrections, adds a 128K context choice for it only, Auto cache = q8_0 on both GPUs). Old exe kept as `LLM Server.exe.bak-20261214`. Started from the exe at 128K: 43.3-43.4 tok/s decode, 977 prompt tok/s on 11.6K tokens, 125 MB in system RAM, 22.8 GB RAM free. Not yet re-checked against the dock.
+- **OpenCode agent team on the calculator task (14 Dec).** A `lead` primary agent plus planner / researcher / coder / reviewer / tester / writer / critic sub-agents (`~/.config/opencode/agent/*.md`, roles copied from the Companion app) and a global `AGENTS.md`, run in the sandbox with `--agent lead`, Qwen4 full Q4 on both GPUs at 64K, one slot. Result: **65/65 hidden tests**, 32 of its own tests, but **~60 min (hit the limit), 68 calls, ~96,200 prompt and ~114,100 generated tokens** at 33.2 tok/s, against solo OpenCode's ~15 min, 24 calls, ~12,900 / ~28,300. Hand-offs: coder (implement + tests), tester (edge cases), reviewer (spec), coder again (harden: nesting-depth limit, ValueError for huge literals, OverflowError handling); the lead was waiting on a final tester pass when time ran out. About 4x the time for the same hidden-test score; the extra hardening goes beyond what the hidden tests check.
+- **Dock blips are not only prompt reading.** During this run they happened while the server was generating (batch size does not matter there), Windows logged the dock's devices re-connecting (17:38), a B580 power limit of 160 W (decode 37 -> 35.5 tok/s) did not stop them, nor did moving the cable. The PC has one USB controller (the chipset's Intel xHCI, 06ED); the dock is a Genesys hub (05E3:0610) on it. PCIe ASPM and USB selective suspend are already off; BIOS L1.53 (Dec 2020). Next steps: a device plugged straight into the PC during load (dock hub vs the PC's USB), a powered PCIe USB card, a BIOS update.
+- **Gemma 4 26B-A4B in `LLM Server.exe` (14 Dec).** `kt-config-gemma4-26b.json` (the Huihui abliterated i1-Q4_K_M, 15.6 GB; `R: 0` = a plain model, never corrected; Qwen4 build; q8_0; dio; 64K) and an entry "Gemma 4 26B-A4B abliterated (roleplay)". A settings file with `"R": 0` now greys out Corrections and the exe passes no `-R`, so single-GPU starts run it plain (it does not fit one card, and the list says so). Started from the exe on Both at 128K with thinking off: 56.4-56.7 tok/s, no reasoning text, 9.6 + 10.3 GB (estimate ~8.7 + 11.6).
+- **`LLM Server.exe` GPU selector (14 Dec, replaces the separate two-GPU entry).** At start-up and after each Stop it runs `llama-server --list-devices` and offers each discrete card (with total and free memory) and "Both" (passes `-TwoGpu -Device <name> -Device2 <name> -TensorSplit <free GB, rounded>`, i.e. 11,15). Every model in the list shows an estimate for the chosen GPU, context and cache: fits / tight (margin under 0.75 GB) / does not fit, from the file sizes (one card: 2-bit file less the 11.5 GB Qwen4 embedding, less ~90% of the CPU layers' share; both: the Q4 file less the embedding, split like `-ts`), the KV cache (per 32K in f16: 0.66 GB Qwen3.5/Qwen4, 3.0 GB Qwen3-30B; q8_0 x0.53, q4_0 x0.28) and 0.6 GB of buffers per card. Starting a model that does not fit asks first; 128K is refused on one card. Checks: Qwen4 on the B580 at 32K estimated ~11.0 of 11.1 GB free ("tight", and it did spill with the desktop holding 1.2 GB); both GPUs at 128K ~10.2 + 13.7 GB (measured ~10.1 + 13.4-13.7 for the server), 41.8-42.1 tok/s from the exe; Qwen4 corrected (r = 3) on the B50 alone at 32K estimated ~11.0 GB, measured 11.07 GB, **26.9 tok/s** (B580: 36-40). The estimates for the Qwen3 and Qwen3.5 models on both GPUs are untested.
+- **The B50 broke `-Device auto`**: it picks the GPU with the most memory, now the B50 (Vulkan1). All `kt-config*.json` now say `"Device": "B580"` (backups `*.bak-b50`), so the single-card corrected setups stay on the B580.
+
 ## Not covered yet
 
 - **All 40 layers corrected:** the prototype covers 36 by default and 38 at `-CpuMoe 2`, because the rest of the coarse tier does not fit in VRAM at 32K context. The early layers matter most (layers 2-3 alone cut KL by 11%), so the last CPU layers are worth winning back: the display on the integrated GPU might free the room.

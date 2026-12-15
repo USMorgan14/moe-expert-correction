@@ -10,7 +10,9 @@ function Get-KtDevices([string]$Bin) {
     # llama-bench's listing also prints ggml-vulkan's device lines, which flag integrated GPUs ("uma: 1"), on stderr;
     # under the callers' ErrorActionPreference = 'Stop', Windows PowerShell would treat those lines as an error
     $ErrorActionPreference = 'Continue'
-    $text = (& (Join-Path $Bin 'llama-bench.exe') --list-devices 2>&1 | Out-String)
+    $exe = Join-Path $Bin 'llama-bench.exe'
+    if (-not (Test-Path $exe)) { $exe = Join-Path $Bin 'llama-server.exe' }   # a build of llama-server only lists them too
+    $text = (& $exe --list-devices 2>&1 | Out-String)
     $uma = @{}
     foreach ($m in [regex]::Matches($text, 'ggml_vulkan: (\d+) = .*?\| uma: (\d)')) { $uma["Vulkan$($m.Groups[1].Value)"] = $m.Groups[2].Value -eq '1' }
     $devs = foreach ($m in [regex]::Matches($text, '(?m)^\s*(Vulkan\d+):\s*(.+?)\s*\((\d+) MiB, (\d+) MiB free\)')) {

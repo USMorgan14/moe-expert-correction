@@ -18,3 +18,8 @@ results/
 *.log
 *.out
 *.gguf
+
+# local-team: this PC's worker list, the worker API key and the hand-off log
+team/team-config.json
+team/worker-key.txt
+team/logs/
