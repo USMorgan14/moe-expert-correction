@@ -87,6 +87,7 @@ param(
     [string]$Config = '',   # settings file; default kt-config.json beside this script (setup-kt.ps1 -Model writes kt-config-<model>.json)
     [string]$CacheType = 'f16',   # KV cache type; q8_0 halves it (Qwen3-30B-A3B: 3 GB at 32K in f16, all 48 layers attend)
     [string]$TensorOverride = '',   # llama-server -ot, e.g. 'per_layer_token_embd=CPU' (Qwen4's 11.5 GB embedding stays in RAM)
+    [string]$Lora = '',   # adapter (GGUF) applied to the model as it loads, e.g. an abliteration; untested with corrections, so use it with -R 0 or -TwoGpu
     [string]$LoadMode = 'dio',   # -lm: dio reads the file once; mmap lets Windows drop unused pages when RAM is short (Qwen4)
     [switch]$NoExact,   # the model has no exact-Q4 prompt path (Qwen4): -ExactPrompt is ignored
     [switch]$Mtp,   # speculative decoding with the model's own MTP layer (Qwen4; see .NOTES)
@@ -99,6 +100,9 @@ param(
     [int]$Layers = 40,   # the model's repeating layers (Qwen4 and Qwen3.5: 40, Qwen3-30B: 48), for -RpcLayers
     [int]$NextN = 0,   # MTP layers after them, which llama.cpp also counts when it splits layers (Qwen4: 1)
     [string]$Bin = 'E:\llama.cpp-killtests\build-vulkan\bin',
+    [string]$MtpModel = '',   # separate MTP head (-md) for -TwoGpu -Mtp, run on -Device2: Unsloth's 7 Dec head, 47 -> 68 tokens/s at 3 drafts (28 Dec)
+    [int]$TwoGpuMtpDraft = 3,   # -MtpDraft for -TwoGpu with -MtpModel: 1 = 58, 2 = 66, 3 = 68.4, 4 = 65 tokens/s (28 Dec)
+    [string]$TwoGpuBin = '',   # the settings file's llama.cpp build for -TwoGpu, when it differs from -Bin (Qwen4: release b13525, 19 Dec)
     [string]$Model = 'D:\llm-models\killtests\Qwen3.5-35B-A3B-UD-IQ2_XXS-Q2_K-downs-merged.gguf',
     [string]$Q4 = 'D:\llm-models\unsloth\Qwen3.5-35B-A3B-GGUF\Qwen3.5-35B-A3B-Q4_K_M.gguf'
 )
@@ -116,7 +120,15 @@ if (Test-Path $cfgPath) {
         }
     }
 }
+# Qwen4 on both GPUs: the official b13525 Vulkan release decoded 49 vs 44 tokens/s short and 44 vs 32 at 16K with
+# an f16 cache, against this folder's 4 Dec build with q8_0 (19 Dec). It has no corrections, which -TwoGpu does not use.
+# With that build -Ubatch 256 decoded at 39 tokens/s and 512 at 47 (Qwen4, 64K, f16; 19 Dec), so it gets 512.
+if ($TwoGpu -and $TwoGpuBin -and -not $PSBoundParameters.ContainsKey('Bin')) {
+    $Bin = $TwoGpuBin
+    if (-not $PSBoundParameters.ContainsKey('Ubatch')) { $Ubatch = 512 }
+}
 foreach ($p in (Join-Path $Bin 'llama-server.exe'), $Model, $Q4) { if (-not (Test-Path $p)) { throw "Not found: $p" } }
+if ($Lora -and -not (Test-Path $Lora)) { throw "Not found: $Lora" }
 if ($R -le 0) { $RLayers = '' }
 if ($Mtp -and -not $CanMtp) {
     Write-Warning 'This model has no MTP layer (or its llama.cpp cannot use it): -Mtp is ignored'
@@ -131,6 +143,10 @@ if ($TwoGpu) {
     if (-not $PSBoundParameters.ContainsKey('CpuMoe')) { $CpuMoe = 0 }
     if (-not $PSBoundParameters.ContainsKey('Context')) { $Context = 131072 }
     if (-not $PSBoundParameters.ContainsKey('LoadMode')) { $LoadMode = 'dio' }
+    if ($Mtp -and $MtpModel) {
+        if (-not (Test-Path $MtpModel)) { throw "Not found: $MtpModel" }
+        if (-not $PSBoundParameters.ContainsKey('MtpDraft')) { $MtpDraft = $TwoGpuMtpDraft }
+    }
 }
 if (Get-Process -Name 'LM Studio' -ErrorAction SilentlyContinue) { throw "Close LM Studio first: it holds VRAM" }
 . (Join-Path $PSScriptRoot 'kt-device.ps1')
@@ -185,7 +201,11 @@ if (-not $NoMask) { $srvArgs += @('--cpu-mask', $CpuMask, '--cpu-strict', '1') }
 if ($NoThinking) { $srvArgs += @('--reasoning', 'off') }
 if ($CacheType -ne 'f16') { $srvArgs += @('-ctk', $CacheType, '-ctv', $CacheType) }
 if ($TensorOverride) { $srvArgs += @('-ot', $TensorOverride) }
+if ($Lora) { $srvArgs += @('--lora', $Lora) }
 if ($Mtp) { $srvArgs += @('--spec-type', 'draft-mtp', '--spec-draft-n-max', "$MtpDraft") }
+# both GPUs: the updated head from its own file, on the second GPU (the B50 has the room; ~2 GB). Answers can differ from
+# no drafts only at near-ties, from rounding when several tokens are checked at once (28 Dec)
+if ($Mtp -and $TwoGpu -and $MtpModel) { $srvArgs += @('-md', $MtpModel, '-devd', $dev2, '-ngld', '99') }
 if ($TwoGpu) {
     $srvArgs[3] = "$Device,$dev2"
     $srvArgs += @('-ts', $TensorSplit)

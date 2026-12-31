@@ -6,6 +6,9 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -37,10 +40,14 @@ class ModelChoice
     public bool CanExact = true;   // offer "Exact prompts" (Qwen4 has no exact-Q4 prompt path yet)
     public bool NoCorr;       // the settings file says R = 0: a plain model, never corrected (Gemma 4)
     public bool CanMtp;       // offer "MTP drafts" (the model has an MTP layer: Qwen4)
+    public bool Xe;           // xe-serve in WSL (xe-serve\run-xe-serve.ps1), not llama.cpp: its own model files and settings
+    public string XeModel;    // xe-serve's model folder in WSL (~/xe-serve-test/models), or null for the script's default (4.17 stock)
     public string Bin;        // the settings file's llama.cpp build, when it is not this folder's (Qwen4)
+    public string TwoGpuBin;  // its build on both GPUs, when that differs (Qwen4: release b13525, 19 Dec)
     // for the memory estimate (see MainForm.Estimate): file sizes, CPU layers, layers, per-layer embedding kept in RAM,
     // and the f16 KV cache at 32K tokens
     public double ModelGB, Q4GB, EmbdGB, Kv32kF16GB;
+    public double MtpGB;   // the separate MTP head for both GPUs (MtpModel in the settings file), on the second GPU
     public int CpuMoe = 4, Layers = 40;
     public string Fit = "";   // shown after the name, e.g. "[fits, ~10.1 of 11.3 GB free]"
     public override string ToString() { return Fit.Length > 0 ? Name + "   " + Fit : Name; }
@@ -64,6 +71,8 @@ class MainForm : Form
 {
     readonly string dir = AppDomain.CurrentDomain.BaseDirectory;
     string Script { get { return Path.Combine(dir, "run-kt-server.ps1"); } }
+    string XeScript { get { return Path.Combine(dir, "xe-serve", "run-xe-serve.ps1"); } }
+    bool xeRun;   // the server this window started is xe-serve
     string IniPath { get { return Path.Combine(dir, "LLM Server.ini"); } }
     string LogPath { get { return Path.Combine(dir, "LLM Server.log"); } }
     string McpPath { get { return Path.Combine(dir, "mcp-search.json"); } }
@@ -72,7 +81,11 @@ class MainForm : Form
     List<GpuInfo> gpus = new List<GpuInfo>();
     string savedGpu;           // the GPU choice from LLM Server.ini, applied once the GPUs are detected
     bool refreshingFit;
-    CheckBox exact, noThink, mtp, web;
+    CheckBox exact, noThink, mtp, web, share;
+    Button keyBtn;
+    string sharedUrl;          // set while a server this exe started listens on the network
+    // the key other devices must send while sharing; kept outside the exe's folder and never written to the log
+    static string KeyPath { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "llm-key.txt"); } }
     NumericUpDown exactMin, port;
     Button startBtn, stopBtn, chatBtn, agentBtn;
     bool applyingPreset;
@@ -106,6 +119,46 @@ class MainForm : Form
         }
     }
     bool spillChecked;
+    // the spill guard (see CheckSpill): automatic step-downs since Start was pressed, the next check while running,
+    // checks in a row over the limit, and whether this spill was already reported
+    int guardSteps, spillHits;
+    DateTime nextSpillCheck;
+    bool spillWarned, spillBusy;
+    const double SpillLimitMB = 250;   // per GPU; healthy starts showed 40-190 MB, slow ones 280 MB and up
+
+    // The helper: Qwen3.5-9B on the RTX 4060 PC (worker\start-worker.ps1 there, with its own spill guard), started and
+    // stopped over SSH ("rtx4060" in ~/.ssh/config, made by worker\ssh-main-pc.ps1). It answers on the LAN with its own
+    // key, which ssh-main-pc's setup copied to HelperKeyPath (22 Dec).
+    const string HelperHost = "rtx4060", HelperUrl = "http://192.168.8.145:8090", HelperIp = "192.168.8.145";
+    const string HelperKeyPath = @"E:\moe-expert-correction\team\worker-key.txt";
+    Button helperStart, helperStop, helperKeyBtn, helperChat, helperLogBtn;
+    ComboBox helperModel;
+    string helperRunning;   // the model file the helper reports (/v1/models), once it is up
+    // the helper's models and start-worker.ps1's settings for each (measured on the 4060 PC, 24 Dec): the 9B fits on the
+    // GPU; the 35B keeps 24 layers' experts in RAM and leaves that PC ~0.2 GB of RAM, so it needs the whole PC
+    static readonly string[] HelperModelNames = {
+        "Qwen3.5-9B: fast (~45 tok/s), light, 32K context",
+        "Qwen3.6-35B: better code (~32 tok/s), needs the whole PC, 16K context" };
+    static readonly string[] HelperModelArgs = {
+        "",
+        " -ModelFile Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf -CpuMoe 24 -Context 16384 -Ubatch 256 -LoadMode mmap" };
+    Label helperStatus;
+    int helperTick;
+    bool helperPolling, helperBusy;
+    // ComfyUI (D:\ComfyUI: PyTorch 2.13 + the ComfyUI-Intel-Arc-XPU add-on, 30 Dec), started hidden with its log in user\.
+    // Its venv python.exe starts the base Python as a child, so Stop ends every python.exe whose command line runs main.py
+    // on ComfyPort (also one started from its .bat). Closing this window leaves ComfyUI running.
+    const string ComfyDir = @"D:\ComfyUI";
+    const int ComfyPort = 8188;
+    static readonly string[] ComfyGpuNames = { "Arc Pro B50 (16 GB)", "Arc B580 (12 GB, also drives the display)" };
+    static readonly string[] ComfyGpuArgs = { "level_zero:1 --reserve-vram 1.5", "level_zero:0 --reserve-vram 2" };
+    ComboBox comfyGpu;
+    Button comfyStart, comfyStop, comfyOpen, comfyLogBtn;
+    Label comfyStatus;
+    int comfyTick;
+    bool comfyPolling, comfyBusy;
+    DateTime comfyStartedAt = DateTime.MinValue;
+    static string ComfyLog { get { return Path.Combine(ComfyDir, @"user\llm-server-comfyui.log"); } }
 
     public MainForm()
     {
@@ -117,7 +170,7 @@ class MainForm : Form
         try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
 
         int lx = 14, cx = 150, y = 14, row = 32;
-        ClientSize = new Size(700, 620 + 3 * row - 4);
+        ClientSize = new Size(700, 620 + 9 * row - 4);
         preset = AddCombo("Preset", lx, cx, y, 360); preset.Items.AddRange(PresetNames); y += row;
         model = AddCombo("Model", lx, cx, y, 520); y += row;
         gpu = AddCombo("GPU", lx, cx, y, 360); gpu.Items.Add(new GpuChoice { Label = "Detecting the GPUs..." }); gpu.SelectedIndex = 0; y += row;
@@ -141,7 +194,76 @@ class MainForm : Form
         web = new CheckBox { Left = cx, Top = y, Width = 360, Text = "Web search tool for the model (DuckDuckGo)" }; Controls.Add(web); y += row;
         AddLabel("Port", lx, y + 2);
         port = new NumericUpDown { Left = cx, Top = y, Width = 80, Minimum = 1024, Maximum = 65535, Value = 8080 };
-        Controls.Add(port); y += row + 6;
+        Controls.Add(port);
+        share = new CheckBox { Left = cx + 95, Top = y, AutoSize = true, Text = "Share on my network (devices need the key)" };
+        keyBtn = new Button { Left = cx + 375, Top = y - 3, Width = 90, Height = 26, Text = "Copy key" };
+        Controls.Add(share); Controls.Add(keyBtn);
+        keyBtn.Click += delegate
+        {
+            try { Clipboard.SetText(EnsureKey()); AppendLog("The key is on the clipboard (it is kept in " + KeyPath + ")."); }
+            catch (Exception e) { AppendLog("Could not copy the key: " + e.Message); }
+        };
+        y += row + 6;
+
+        // the helper on the RTX 4060 PC. Start goes through WMI (Win32_Process.Create): a process started from the SSH session
+        // itself ends with the session. Stop skips its own PowerShell, whose command line also names start-worker.
+        AddLabel("Helper (RTX 4060)", lx, y + 6);
+        helperModel = new ComboBox { Left = cx, Top = y + 2, Width = 395, DropDownStyle = ComboBoxStyle.DropDownList };
+        helperModel.Items.AddRange(HelperModelNames); helperModel.SelectedIndex = 0; Controls.Add(helperModel);
+        helperStart = new Button { Left = cx + 400, Top = y, Width = 95, Height = 28, Text = "Start helper" };
+        Controls.Add(helperStart);
+        y += row;
+        helperStop = new Button { Left = cx, Top = y, Width = 95, Height = 28, Text = "Stop helper" };
+        helperChat = new Button { Left = cx + 100, Top = y, Width = 95, Height = 28, Text = "Open chat" };
+        helperKeyBtn = new Button { Left = cx + 200, Top = y, Width = 95, Height = 28, Text = "Copy key" };
+        helperLogBtn = new Button { Left = cx + 300, Top = y, Width = 95, Height = 28, Text = "Helper log" };
+        foreach (var b in new[] { helperStop, helperChat, helperKeyBtn, helperLogBtn }) Controls.Add(b);
+        y += row + 2;
+        helperStatus = new Label { Left = cx, Top = y, Width = 520, Height = 20, ForeColor = Color.Gray, Text = "Helper: checking..." };
+        Controls.Add(helperStatus);
+        helperModel.SelectedIndexChanged += delegate { SaveSettings(); };
+        helperStart.Click += delegate { HelperCommand("start", "$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File C:\\llm-worker\\start-worker.ps1 -MainPc " + MainPcIp() + HelperModelArgs[Math.Max(0, helperModel.SelectedIndex)] + "' }; 'started (code ' + $r.ReturnValue + ')'"); };
+        helperStop.Click += delegate
+        {
+            HelperCommand("stop", "Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'powershell.exe' -and $_.ProcessId -ne $PID -and $_.CommandLine -match 'start-worker' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }; " +
+                "Get-Process llama-server -ErrorAction SilentlyContinue | Where-Object { $_.Path -like 'C:\\llm-worker\\*' } | Stop-Process -Force; 'stopped'");
+        };
+        helperLogBtn.Click += delegate { HelperCommand("log", "Get-Content C:\\llm-worker\\worker-guard.log -Tail 12"); };
+        helperChat.Click += delegate
+        {
+            AppendLog("Helper chat: " + HelperUrl + "/ - it asks for the helper's key (Copy key), under Settings. For programs: API " + HelperUrl + "/v1 with that key, model Qwen3.5-9B.");
+            Process.Start(HelperUrl + "/");
+        };
+        helperKeyBtn.Click += delegate
+        {
+            try { Clipboard.SetText(File.ReadAllText(HelperKeyPath).Trim()); AppendLog("The helper's key is on the clipboard (kept in " + HelperKeyPath + ")."); }
+            catch (Exception e) { AppendLog("Could not read the helper's key: " + e.Message); }
+        };
+        y += row - 6;
+
+        AddLabel("ComfyUI (Arc)", lx, y + 6);
+        comfyGpu = new ComboBox { Left = cx, Top = y + 2, Width = 395, DropDownStyle = ComboBoxStyle.DropDownList };
+        comfyGpu.Items.AddRange(ComfyGpuNames); comfyGpu.SelectedIndex = 0; Controls.Add(comfyGpu);
+        comfyStart = new Button { Left = cx + 400, Top = y, Width = 95, Height = 28, Text = "Start ComfyUI" };
+        Controls.Add(comfyStart);
+        y += row;
+        comfyStop = new Button { Left = cx, Top = y, Width = 95, Height = 28, Text = "Stop ComfyUI" };
+        comfyOpen = new Button { Left = cx + 100, Top = y, Width = 95, Height = 28, Text = "Open ComfyUI" };
+        comfyLogBtn = new Button { Left = cx + 200, Top = y, Width = 95, Height = 28, Text = "ComfyUI log" };
+        foreach (var b in new[] { comfyStop, comfyOpen, comfyLogBtn }) Controls.Add(b);
+        y += row + 2;
+        comfyStatus = new Label { Left = cx, Top = y, Width = 520, Height = 20, ForeColor = Color.Gray, Text = "ComfyUI: checking..." };
+        Controls.Add(comfyStatus);
+        comfyGpu.SelectedIndexChanged += delegate { SaveSettings(); };
+        comfyStart.Click += delegate { StartComfy(); };
+        comfyStop.Click += delegate { StopComfy(); };
+        comfyOpen.Click += delegate { Process.Start("http://127.0.0.1:" + ComfyPort + "/"); };
+        comfyLogBtn.Click += delegate
+        {
+            if (File.Exists(ComfyLog)) Process.Start("notepad.exe", "\"" + ComfyLog + "\"");
+            else AppendLog("No ComfyUI log yet (" + ComfyLog + ").");
+        };
+        y += row - 6;
 
         startBtn = new Button { Left = lx, Top = y, Width = 130, Height = 32, Text = "Start server" };
         stopBtn = new Button { Left = lx + 140, Top = y, Width = 130, Height = 32, Text = "Stop server" };
@@ -182,9 +304,21 @@ class MainForm : Form
         AddModel("Qwen3-30B-A3B Thinking 2507", "kt-config-qwen3-thinking.json", false, true, false, 48, 3.0);
         AddModel("Qwen4-35B-A3B", "kt-config-qwen4.json", true, false, true, 40, 0.66);
         AddModel("Qwen4-35B-A3B hybrid (better answers, ~8% slower)", "kt-config-qwen4-hybrid.json", true, false, true, 40, 0.66);
+        // The same Q4 file with OS-Software's Heretic v3 LoRA (0.19 GB, "Lora" in the settings file) applied as it loads: no
+        // corrections, both GPUs only; MTP is not offered because the adapter was not checked with the draft layer
+        AddModel("Qwen4-35B-A3B abliterated (Heretic v3 add-on)", "kt-config-qwen4-abliterated.json", true, false, false, 40, 0.66);
         // Gemma 4 26B-A4B (MoE, abliterated, for roleplay): a plain model, no corrections; fits on both GPUs only.
         // 56-57 tok/s on both at 64K, 128K fits; its KV (q8_0) was ~1.7 GB at 64K, so ~1.6 GB per 32K in f16 (14 Dec)
         AddModel("Gemma 4 26B-A4B abliterated (roleplay)", "kt-config-gemma4-26b.json", true, false, false, 30, 1.6);
+        // Qwen4 EXL3 4.17-bit on xe-serve in WSL, a pipeline over the B580 + B50 with MTP 4: 98.7 tokens/s against 68.4 for
+        // llama.cpp with MTP, prompts ~4,500 tokens/s, same quality on six Roblox tasks (30 Dec). Always both GPUs; its own
+        // cache (int8) and drafts, so the cache, MTP, thinking, web and sharing options do not apply.
+        if (File.Exists(XeScript))
+        {
+            model.Items.Add(new ModelChoice { Name = "Qwen4-35B-A3B on xe-serve (WSL, both GPUs, ~99 tok/s)", Xe = true, CanThink = false, CanExact = false, CanMtp = false, NoCorr = true });
+            // Heretic abliterated EXL3 4.08-bit (catonooka): same speed, refused 0 of 6 edgy prompts, but 2 of 6 Roblox scripts broken (30 Dec)
+            model.Items.Add(new ModelChoice { Name = "Qwen4-35B-A3B Heretic on xe-serve (WSL, both GPUs, ~100 tok/s, uncensored)", Xe = true, XeModel = "Qwen4-35B-A3B-Heretic-exl3-4.08", CanThink = false, CanExact = false, CanMtp = false, NoCorr = true });
+        }
         model.SelectedIndexChanged += delegate { if (!refreshingFit) UpdateThinkBox(); };
         gpu.SelectedIndexChanged += delegate { if (!refreshingFit) { UpdateThinkBox(); RefreshFit(); } };
         ctx.SelectedIndexChanged += delegate { if (!refreshingFit) RefreshFit(); };
@@ -199,6 +333,7 @@ class MainForm : Form
         EventHandler custom = delegate { if (!applyingPreset && !refreshingFit && preset.SelectedIndex != 0) preset.SelectedIndex = 0; };
         foreach (var c in new[] { model, corr, ctx, cache }) c.SelectedIndexChanged += custom;
         foreach (var c in new[] { exact, noThink, mtp, web }) c.CheckedChanged += custom;
+        mtp.CheckedChanged += delegate { if (!refreshingFit) RefreshFit(); };   // the MTP head changes what fits on both GPUs
         UpdateThinkBox();
         DetectGpus();
 
@@ -234,8 +369,13 @@ class MainForm : Form
         {
             string json = File.ReadAllText(path);
             m.Bin = JsonString(json, "Bin");
+            m.TwoGpuBin = JsonString(json, "TwoGpuBin");
             m.ModelGB = FileGB(JsonString(json, "Model"));
             m.Q4GB = FileGB(JsonString(json, "Q4"));
+        m.MtpGB = FileGB(JsonString(json, "MtpModel"));
+            double lora = FileGB(JsonString(json, "Lora"));   // an adapter loads beside the model
+            if (m.ModelGB > 0) m.ModelGB += lora;
+            if (m.Q4GB > 0) m.Q4GB += lora;
             var cm = System.Text.RegularExpressions.Regex.Match(json, @"""CpuMoe""\s*:\s*(\d+)");
             if (cm.Success) m.CpuMoe = int.Parse(cm.Groups[1].Value);
             m.NoCorr = System.Text.RegularExpressions.Regex.IsMatch(json, @"""R""\s*:\s*0\b");
@@ -349,18 +489,24 @@ class MainForm : Form
 
     int ContextTokens { get { return CtxValues[Math.Max(0, ctx.SelectedIndex)]; } }
 
-    string CacheTypeFor(GpuChoice g, int context)
+    string CacheTypeFor(GpuChoice g, int context, ModelChoice sel)
     {
         if (cache.SelectedIndex > 0) return (string)cache.SelectedItem;
-        // Auto: on one 12 GB card f16 up to 16K, q8_0 at 32K, q4_0 at 64K; on both GPUs q8_0 fits up to 128K (14 Dec)
-        if (g != null && g.Both) return "q8_0";
+        // Auto: on one 12 GB card f16 up to 16K, q8_0 at 32K, q4_0 at 64K. On both GPUs f16 up to 64K (Qwen4, new build:
+        // 40 tok/s at 64K vs 38 with q8_0) and q8_0 at 128K, where f16 spilled to system RAM (19 Dec)
+        // Other models (Gemma) keep q8_0 on both GPUs: f16 was not checked with them
+        if (g != null && g.Both) return context <= 65536 && sel != null && !string.IsNullOrEmpty(sel.TwoGpuBin) ? "f16" : "q8_0";
         return context > 32768 ? "q4_0" : context > 16384 ? "q8_0" : "f16";
     }
 
     // the -TensorSplit for both GPUs: their free memory in whole GB (B580 11 : B50 15, as measured on 14 Dec)
-    static int[] SplitFor(GpuChoice g)
+    // with MTP the second GPU also holds the 2 GB head, so it takes a smaller share of the model: at 64K f16, 11,15 left
+    // the B50 at 15.7 GB, 12,14 gave 10.9 + 14.5 GB and decoded a little faster (68.7 against 65.4 tokens/s code; 28 Dec)
+    int[] SplitFor(GpuChoice g, ModelChoice m)
     {
-        return new[] { Math.Max(1, (int)Math.Round(g.Devs[0].FreeGB)), Math.Max(1, (int)Math.Round(g.Devs[1].FreeGB)) };
+        double f1 = g.Devs[1].FreeGB;
+        if (m != null && mtp != null && mtp.Checked && m.CanMtp && m.MtpGB > 0) f1 -= m.MtpGB + 0.3;
+        return new[] { Math.Max(1, (int)Math.Round(g.Devs[0].FreeGB)), Math.Max(1, (int)Math.Round(f1)) };
     }
 
     // Estimated GPU memory, an estimate only: weights on the GPU + KV cache + ~0.6 GB of buffers per card.
@@ -384,9 +530,11 @@ class MainForm : Form
             return margin;
         }
         if (m.Q4GB <= 0) { text = "[no Q4 file for both GPUs]"; return -1; }
-        var ts = SplitFor(g);
+        var ts = SplitFor(g, m);
         double total = m.Q4GB - m.EmbdGB + kv, s0 = ts[0] / (double)(ts[0] + ts[1]);
         double n0 = total * s0 + 0.6, n1 = total * (1 - s0) + 0.6;
+        // the MTP head and its own small cache go on the second GPU (2.0 GB file; 28 Dec)
+        if (mtp != null && mtp.Checked && m.CanMtp && m.MtpGB > 0) n1 += m.MtpGB + 0.3;
         double mg = Math.Min(g.Devs[0].FreeGB - n0, g.Devs[1].FreeGB - n1);
         text = string.Format("[{0}, ~{1:N1} + {2:N1} GB of {3:N1} + {4:N1} free]", FitWord(mg), n0, n1, g.Devs[0].FreeGB, g.Devs[1].FreeGB);
         return mg;
@@ -409,7 +557,7 @@ class MainForm : Form
             {
                 var m = (ModelChoice)model.Items[i];
                 string text;
-                Estimate(m, g, context, CacheTypeFor(g, context), out text);
+                Estimate(m, g, context, CacheTypeFor(g, context, m), out text);
                 m.Fit = text;
                 model.Items[i] = m;   // re-adding the item redraws its text
             }
@@ -429,7 +577,12 @@ class MainForm : Form
         exact.Enabled = ex && startBtn.Enabled;
         exactMin.Enabled = ex && exact.Checked && startBtn.Enabled;
         mtp.Enabled = m != null && m.CanMtp && startBtn.Enabled;   // stays checked for when a Qwen4 model is picked again
+        // both GPUs use Unsloth's updated head (7 Dec) from its own file, 3 tokens ahead: 47 -> 68 tokens/s at 32K (28 Dec)
+        mtp.Text = both && m != null && m.MtpGB > 0
+            ? "MTP drafts (both GPUs: ~45% faster, ~2 GB more on the B50)"
+            : "MTP drafts (Qwen4, corrections off: ~6% faster code, slower prose)";
         corr.Enabled = !both && (m == null || !m.NoCorr) && startBtn.Enabled;   // both GPUs run the Q4 file: nothing to correct
+        if (m != null && m.Xe) { mtp.Enabled = false; cache.Enabled = false; web.Enabled = false; share.Enabled = false; }
         gpu.Enabled = startBtn.Enabled;
     }
 
@@ -441,6 +594,7 @@ class MainForm : Form
         {
             var m = o as ModelChoice;
             if (m != null && !string.IsNullOrEmpty(m.Bin)) yield return m.Bin;
+            if (m != null && !string.IsNullOrEmpty(m.TwoGpuBin)) yield return m.TwoGpuBin;
         }
     }
 
@@ -481,10 +635,220 @@ class MainForm : Form
         return list;
     }
 
+    // The llama-server this window started (the child of its run-kt-server.ps1), and none other: another program
+    // (vram-switch.js) runs Qwen4 from the same build, and the spill guard must not measure or stop its server.
+    List<Process> OwnServers()
+    {
+        var list = new List<Process>();
+        int own = -1;
+        try { if (OwnRunning) own = ps.Id; } catch { }
+        foreach (var p in Process.GetProcessesByName("llama-server"))
+        {
+            if (own > 0 && ParentPid(p) == own) list.Add(p); else p.Dispose();
+        }
+        return list;
+    }
+
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    struct ProcessBasicInfo { public IntPtr Reserved1, PebBaseAddress, Reserved2a, Reserved2b, UniqueProcessId, InheritedFromUniqueProcessId; }
+
+    [System.Runtime.InteropServices.DllImport("ntdll.dll")]
+    static extern int NtQueryInformationProcess(IntPtr handle, int infoClass, ref ProcessBasicInfo info, int size, out int returned);
+
+    static int ParentPid(Process p)
+    {
+        try
+        {
+            var pbi = new ProcessBasicInfo(); int n;
+            if (NtQueryInformationProcess(p.Handle, 0, ref pbi, System.Runtime.InteropServices.Marshal.SizeOf(pbi), out n) != 0) return -1;
+            return pbi.InheritedFromUniqueProcessId.ToInt32();
+        }
+        catch { return -1; }
+    }
+
     bool OwnRunning { get { return ps != null && !ps.HasExited; } }
+
+    // the main PC's address on the helper's network: the helper's firewall lets its port and SSH in from it only
+    string MainPcIp()
+    {
+        var ips = LanAddresses();
+        string net = HelperIp.Substring(0, HelperIp.LastIndexOf('.') + 1);
+        foreach (var ip in ips) if (ip.StartsWith(net)) return ip;
+        return ips.Count > 0 ? ips[0] : "192.168.8.121";
+    }
+
+    // runs one PowerShell command on the RTX 4060 PC over SSH (key login, no prompts) and logs its answer
+    void HelperCommand(string what, string command)
+    {
+        if (helperBusy) return;
+        helperBusy = true;
+        AppendLog(DateTime.Now.ToString("HH:mm:ss") + " helper: " + what + "...");
+        Task.Run(() =>
+        {
+            try
+            {
+                var si = new ProcessStartInfo("ssh.exe", "-o BatchMode=yes -o ConnectTimeout=8 " + HelperHost + " \"" + command.Replace("\"", "\\\"") + "\"")
+                { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
+                using (var p = Process.Start(si))
+                {
+                    var err = p.StandardError.ReadToEndAsync();
+                    string o = p.StandardOutput.ReadToEnd();
+                    if (!p.WaitForExit(60000)) { try { p.Kill(); } catch { } return "no answer from the RTX 4060 PC within 60 s"; }
+                    var kept = new List<string>(); foreach (var l in err.Result.Split('\n')) if (!System.Text.RegularExpressions.Regex.IsMatch(l, "post-quantum|store now|upgraded|^\\s*$")) kept.Add(l.TrimEnd()); string e = string.Join("\n", kept.ToArray());
+                    if (p.ExitCode == 255) return "could not reach the RTX 4060 PC over SSH (is it on, with SSH running?) " + e.Trim();
+                    return (o + (e.Length > 0 ? "\n" + e : "")).Trim();
+                }
+            }
+            catch (Exception ex) { return "could not run ssh.exe: " + ex.Message; }
+        }).ContinueWith(t =>
+        {
+            helperBusy = false;
+            if (IsDisposed) return;
+            foreach (var l in t.Result.Split('\n')) if (l.Trim().Length > 0) AppendLog("  " + l.TrimEnd());
+            helperTick = 0;   // check its state again soon
+        }, TaskScheduler.FromCurrentSynchronizationContext());
+    }
+
+    // which model the helper runs: llama-server's /v1/models gives the file name (needs the helper's key)
+    void FetchHelperModel()
+    {
+        helperRunning = "";
+        Task.Run(() =>
+        {
+            try
+            {
+                var req = (HttpWebRequest)WebRequest.Create(HelperUrl + "/v1/models");
+                req.Timeout = 3000; req.Proxy = null;
+                req.Headers.Add("Authorization", "Bearer " + File.ReadAllText(HelperKeyPath).Trim());
+                using (var r = req.GetResponse())
+                using (var sr = new StreamReader(r.GetResponseStream()))
+                {
+                    var mt = System.Text.RegularExpressions.Regex.Match(sr.ReadToEnd(), "\"id\"\\s*:\\s*\"([^\"]+)\"");
+                    return mt.Success ? "(" + Path.GetFileNameWithoutExtension(mt.Groups[1].Value) + ")" : "";
+                }
+            }
+            catch { return ""; }
+        }).ContinueWith(t => { if (!IsDisposed) helperRunning = t.Result; }, TaskScheduler.FromCurrentSynchronizationContext());
+    }
+
+    static int HelperHealth()
+    {
+        try
+        {
+            var req = (HttpWebRequest)WebRequest.Create(HelperUrl + "/health");
+            req.Timeout = 1500; req.Proxy = null;
+            using (var r = (HttpWebResponse)req.GetResponse()) return (int)r.StatusCode;
+        }
+        catch (WebException e)
+        {
+            var r = e.Response as HttpWebResponse;
+            if (r != null) { int c = (int)r.StatusCode; r.Close(); return c; }
+            return -1;
+        }
+        catch { return -1; }
+    }
+
+    void PollHelper()
+    {
+        if (helperPolling || helperTick-- > 0) return;
+        helperTick = 3;   // every ~6 s (the timer ticks every 1.5 s)
+        helperPolling = true;
+        Task.Run(() => HelperHealth()).ContinueWith(t =>
+        {
+            helperPolling = false;
+            if (IsDisposed) return;
+            int c = t.Result;
+            if (c == 200) { if (helperRunning == null) FetchHelperModel(); helperStatus.Text = "Helper: running " + (helperRunning ?? "") + ", chat " + HelperUrl + "  API " + HelperUrl + "/v1, needs its key"; helperStatus.ForeColor = Color.SeaGreen; }
+            if (c != 200) helperRunning = null;
+            if (c == 200) { }
+            else if (c > 0) { helperStatus.Text = "Helper: loading the model..."; helperStatus.ForeColor = Color.DarkOrange; }
+            else { helperStatus.Text = "Helper: stopped, or the RTX 4060 PC is off"; helperStatus.ForeColor = Color.DimGray; }
+            helperStart.Enabled = c == -1 && !helperBusy;
+            helperStop.Enabled = c != -1;
+            helperChat.Enabled = c == 200;
+        }, TaskScheduler.FromCurrentSynchronizationContext());
+    }
+
+    static int ComfyHealth()
+    {
+        try
+        {
+            var req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + ComfyPort + "/system_stats");
+            req.Timeout = 1500; req.Proxy = null;
+            using (var r = (HttpWebResponse)req.GetResponse()) return (int)r.StatusCode;
+        }
+        catch (WebException e)
+        {
+            var r = e.Response as HttpWebResponse;
+            if (r != null) { int c = (int)r.StatusCode; r.Close(); return c; }
+            return -1;
+        }
+        catch { return -1; }
+    }
+
+    void StartComfy()
+    {
+        string py = Path.Combine(ComfyDir, @".venv\Scripts\python.exe");
+        if (!File.Exists(py)) { AppendLog("ComfyUI is not at " + ComfyDir + "."); return; }
+        if (ComfyHealth() != -1) { AppendLog("ComfyUI is already running at http://127.0.0.1:" + ComfyPort + "/."); return; }
+        int g = Math.Max(0, comfyGpu.SelectedIndex);
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(ComfyLog));
+            string args = "/c \"\"" + py + "\" -u main.py --oneapi-device-selector " + ComfyGpuArgs[g] +
+                          " --enable-dynamic-vram --listen 127.0.0.1 --port " + ComfyPort + " --disable-auto-launch > \"" + ComfyLog + "\" 2>&1\"";
+            Process.Start(new ProcessStartInfo("cmd.exe", args) { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = ComfyDir }).Dispose();
+            comfyStartedAt = DateTime.Now;
+            comfyTick = 0;
+            AppendLog(DateTime.Now.ToString("HH:mm:ss") + " starting ComfyUI on the " + ComfyGpuNames[g] + "; it opens at http://127.0.0.1:" + ComfyPort + "/ (log: " + ComfyLog + ")");
+            if (OwnRunning) AppendLog("Note: the LLM server is running too. If it uses the same GPU, one of them may run short of GPU memory and spill into RAM.");
+        }
+        catch (Exception e) { AppendLog("Could not start ComfyUI: " + e.Message); }
+    }
+
+    void StopComfy()
+    {
+        if (comfyBusy) return;
+        comfyBusy = true;
+        comfyStartedAt = DateTime.MinValue;
+        AppendLog(DateTime.Now.ToString("HH:mm:ss") + " stopping ComfyUI");
+        string script = "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object { $_.CommandLine -match 'main\\.py' -and $_.CommandLine -match '--port " + ComfyPort + "\\b' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }";
+        string enc = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
+        Task.Run(() =>
+        {
+            try
+            {
+                var k = Process.Start(new ProcessStartInfo("powershell.exe", "-NoProfile -EncodedCommand " + enc) { UseShellExecute = false, CreateNoWindow = true });
+                k.WaitForExit(30000);
+            }
+            catch { }
+        }).ContinueWith(t => { comfyBusy = false; comfyTick = 0; if (!IsDisposed) AppendLog("ComfyUI stopped."); }, TaskScheduler.FromCurrentSynchronizationContext());
+    }
+
+    void PollComfy()
+    {
+        if (comfyPolling || comfyTick-- > 0) return;
+        comfyTick = 3;   // every ~6 s
+        comfyPolling = true;
+        Task.Run(() => ComfyHealth()).ContinueWith(t =>
+        {
+            comfyPolling = false;
+            if (IsDisposed) return;
+            int c = t.Result;
+            bool starting = (DateTime.Now - comfyStartedAt).TotalSeconds < 180;
+            if (c == 200) { comfyStartedAt = DateTime.MinValue; comfyStatus.Text = "ComfyUI: running at http://127.0.0.1:" + ComfyPort; comfyStatus.ForeColor = Color.SeaGreen; }
+            else if (c > 0 || starting) { comfyStatus.Text = "ComfyUI: starting..."; comfyStatus.ForeColor = Color.DarkOrange; }
+            else { comfyStatus.Text = "ComfyUI: stopped"; comfyStatus.ForeColor = Color.DimGray; }
+            comfyStart.Enabled = c == -1 && !starting && !comfyBusy;
+            comfyStop.Enabled = (c != -1 || starting) && !comfyBusy;
+            comfyOpen.Enabled = c == 200;
+        }, TaskScheduler.FromCurrentSynchronizationContext());
+    }
 
     void Poll()
     {
+        PollHelper();
+        PollComfy();
         if (polling || stopping) return;
         polling = true;
         int p = (int)port.Value;
@@ -496,8 +860,11 @@ class MainForm : Form
             var others = OurServers();
             bool any = others.Count > 0;
             foreach (var o in others) o.Dispose();
-            if (code == 200 && OwnRunning && !spillChecked) { spillChecked = true; CheckSpill(); }
-            if (code == 200)
+            if (code == 200 && OwnRunning && !spillChecked) { spillChecked = true; nextSpillCheck = DateTime.Now.AddSeconds(30); CheckSpill(true); }
+            else if (code == 200 && OwnRunning && DateTime.Now >= nextSpillCheck) { nextSpillCheck = DateTime.Now.AddSeconds(30); CheckSpill(false); }
+            if (code == 200 && OwnRunning && sharedUrl != null)
+                SetStatus("Running and shared: " + sharedUrl + "  (key: Copy key)", Color.SeaGreen, false, true, true);
+            else if (code == 200)
                 SetStatus("Running: chat at http://127.0.0.1:" + p + "  (API: http://127.0.0.1:" + p + "/v1)", Color.SeaGreen, false, true, true);
             else if (code > 0)
                 SetStatus("Loading the model (the first start reads about 25 GB)...", Color.DarkOrange, false, true);
@@ -510,14 +877,20 @@ class MainForm : Form
         }, TaskScheduler.FromCurrentSynchronizationContext());
     }
 
-    // Once the model is loaded: how much of the server's GPU memory Windows put in system RAM. Healthy starts on
-    // the B580 showed 90-150 MB there; slow ones 280 MB and up.
-    void CheckSpill()
+    // The spill guard. How much of the server's GPU memory Windows has put in system RAM, per GPU (the largest).
+    // Healthy starts on the B580 showed 90-150 MB there; slow ones 280 MB and up; Qwen4 on both GPUs at 128K with
+    // an f16 cache spilled ~440 MB on the B580 and crawled (19 Dec).
+    // atLoad: just after the model loaded, before any chat: over the limit, restart one step smaller by itself
+    // (at most 3 times). While running (every 30 s, e.g. Roblox Studio took GPU memory): after 2 checks in a row over
+    // the limit, ask before restarting, since a restart ends any reply in progress.
+    void CheckSpill(bool atLoad)
     {
+        if (spillBusy || xeRun) return;   // xe-serve: no per-process GPU counters inside WSL
+        spillBusy = true;
         Task.Run(() =>
         {
-            double shared = 0;
-            var servers = OurServers();
+            var perGpu = new Dictionary<string, double>();
+            var servers = OwnServers();
             try
             {
                 var cat = new PerformanceCounterCategory("GPU Process Memory");
@@ -525,19 +898,94 @@ class MainForm : Form
                 foreach (var s in servers)
                     foreach (var n in names)
                         if (n.StartsWith("pid_" + s.Id + "_"))
-                            using (var c = new PerformanceCounter("GPU Process Memory", "Shared Usage", n, true)) shared += c.NextValue();
+                            using (var c = new PerformanceCounter("GPU Process Memory", "Shared Usage", n, true))
+                            {
+                                var mt = System.Text.RegularExpressions.Regex.Match(n, @"luid_\w+?_phys");
+                                string key = mt.Success ? mt.Value : n;
+                                double v; perGpu.TryGetValue(key, out v);
+                                perGpu[key] = v + c.NextValue() / (1024 * 1024);
+                            }
             }
-            catch { return -1.0; }
+            catch { return null; }
             finally { foreach (var s in servers) s.Dispose(); }
-            return shared / (1024 * 1024);
+            return perGpu;
         }).ContinueWith(t =>
         {
-            if (IsDisposed || t.Result < 0) return;
-            if (t.Result > 200)
-                AppendLog(string.Format("WARNING: {0:N0} MB of the server's GPU memory is in system RAM, so replies will be slow. " +
-                    "Stop and start again with a smaller context or KV cache (Auto picks one that fits), and close other programs that use the GPU.", t.Result));
-            else
-                AppendLog(string.Format("GPU memory check: OK ({0:N0} MB in system RAM)", t.Result));
+            spillBusy = false;
+            if (IsDisposed || stopping || t.Result == null || !OwnRunning) return;
+            double worst = 0;
+            var parts = new List<string>();
+            foreach (var v in t.Result.Values) { worst = Math.Max(worst, v); parts.Add(v.ToString("N0")); }
+            string each = string.Join(" + ", parts.ToArray());
+            if (worst <= SpillLimitMB)
+            {
+                if (atLoad) AppendLog(string.Format("GPU memory check: OK ({0} MB in system RAM)", each.Length > 0 ? each : "0"));
+                if (spillWarned) AppendLog(DateTime.Now.ToString("HH:mm:ss") + " GPU memory check: back to normal (" + each + " MB in system RAM)");
+                spillHits = 0; spillWarned = false;
+                return;
+            }
+            string step;
+            bool canStep = StepDown(false, out step);
+            if (atLoad)
+            {
+                if (canStep && guardSteps < 3)
+                {
+                    guardSteps++;
+                    GuardRestart(string.Format("Spill guard: {0} MB of the server's GPU memory went to system RAM, which makes replies " +
+                        "several times slower. Restarting with {1}.", each, step));
+                }
+                else
+                    AppendLog(string.Format("WARNING: {0} MB of the server's GPU memory is in system RAM, so replies will be slow, and the guard " +
+                        "has no smaller setting left to try. Close other programs that use the GPU, then Stop and Start.", each));
+                return;
+            }
+            if (++spillHits < 2 || spillWarned) return;
+            spillWarned = true;
+            AppendLog(string.Format("{0} WARNING: {1} MB of the server's GPU memory moved to system RAM; replies are slower now.", DateTime.Now.ToString("HH:mm:ss"), each));
+            string q = string.Format("{0} MB of the server's GPU memory has moved to system RAM, so replies are several times slower. " +
+                "Another program (Roblox Studio, a game, ComfyUI) probably took GPU memory.\n\n", each);
+            if (!canStep)
+                MessageBox.Show(this, q + "There is no smaller setting to restart with. Close the other program, or Stop the server.", Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            else if (MessageBox.Show(this, q + "Restart now with " + step + "? A reply in progress would be cut off.\n\n" +
+                     "No: keep running slowly (closing the other program may fix it).", Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes
+                     && OwnRunning && !stopping)
+                GuardRestart("Spill guard: restarting with " + step + ".");
+        }, TaskScheduler.FromCurrentSynchronizationContext());
+    }
+
+    // One step smaller: f16 -> q8_0 cache; q8_0 -> q4_0 on one GPU; then the next smaller context. apply: set the
+    // Cache and Context boxes to it (so a restart uses it, and the window shows it).
+    bool StepDown(bool apply, out string text)
+    {
+        var g = SelectedGpu;
+        bool both = g != null && g.Both;
+        int ci = Math.Max(0, ctx.SelectedIndex);
+        string cur = CacheTypeFor(g, CtxValues[ci], model.SelectedItem as ModelChoice);
+        int newCi = ci; string newCache = cur;
+        if (cur == "f16") newCache = "q8_0";
+        else if (cur == "q8_0" && !both) newCache = "q4_0";
+        else if (ci > 0) newCi = ci - 1;
+        else { text = null; return false; }
+        text = string.Format("{0}K context and a {1} cache", CtxValues[newCi] / 1024, newCache);
+        if (apply)
+        {
+            ctx.SelectedIndex = newCi;
+            cache.SelectedIndex = Array.IndexOf(CacheNames, newCache);
+        }
+        return true;
+    }
+
+    void GuardRestart(string why)
+    {
+        AppendLog(DateTime.Now.ToString("HH:mm:ss") + " " + why);
+        string step;
+        if (!StepDown(true, out step)) return;
+        stopping = true;
+        SetStatus("Restarting with a smaller setting...", Color.DarkOrange, false, false);
+        Task.Run(() => { KillOwn(); System.Threading.Thread.Sleep(3000); }).ContinueWith(t =>   // the driver frees the memory
+        {
+            stopping = false;
+            StartServer(true);
         }, TaskScheduler.FromCurrentSynchronizationContext());
     }
 
@@ -548,7 +996,7 @@ class MainForm : Form
         stopBtn.Enabled = canStop;
         chatBtn.Enabled = canChat;
         agentBtn.Enabled = canChat && AgentScript != null;
-        foreach (Control c in new Control[] { preset, model, corr, ctx, cache, exact, web, port }) c.Enabled = canStart;
+        foreach (Control c in new Control[] { preset, model, corr, ctx, cache, exact, web, port, share }) c.Enabled = canStart;
         web.Enabled = canStart && File.Exists(McpPath);
         exactMin.Enabled = canStart && exact.Checked;
         UpdateThinkBox();
@@ -556,7 +1004,8 @@ class MainForm : Form
 
     // ---- start / stop ----
 
-    void StartServer()
+    // auto: the spill guard restarting one step smaller (no questions, and its step count carries on)
+    void StartServer(bool auto = false)
     {
         if (Process.GetProcessesByName("LM Studio").Length > 0)
         {
@@ -573,25 +1022,26 @@ class MainForm : Form
         var g = SelectedGpu;
         bool both = g != null && g.Both;
         int context = ContextTokens;
-        if (context > 65536 && !both)
+        if (context > 65536 && !both && !m.Xe)
         {
             MessageBox.Show(this, "128K context fits only with the model on both GPUs. Pick 64K or less, or GPU: Both.", Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
-        string cacheType = CacheTypeFor(g, context);
+        string cacheType = CacheTypeFor(g, context, m);
         string fitText;
         double margin = Estimate(m, g, context, cacheType, out fitText);
-        if (margin < 0 && MessageBox.Show(this, "By the estimate this model does not fit on the chosen GPU at this context " + fitText +
+        if (margin < 0 && !auto && MessageBox.Show(this, "By the estimate this model does not fit on the chosen GPU at this context " + fitText +
                 ".\n\nPast the GPU's memory Windows moves buffers to system RAM and replies get several times slower. Start anyway?",
                 Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes)
             return;
-        spillChecked = false;
+        spillChecked = false; spillHits = 0; spillWarned = false;
+        if (!auto) guardSteps = 0;
 
         var a = new StringBuilder();   // the script's parameters
         if (m.Config != null) a.Append(" -Config \"").Append(m.Config).Append('"');
         if (both)
         {
-            var ts = SplitFor(g);
+            var ts = SplitFor(g, m);
             a.Append(" -TwoGpu -Device \"").Append(g.Devs[0].Name).Append("\" -Device2 \"").Append(g.Devs[1].Name)
              .Append("\" -TensorSplit ").Append(ts[0]).Append(',').Append(ts[1]);
         }
@@ -607,13 +1057,31 @@ class MainForm : Form
         if (noThink.Checked && m.CanThink) a.Append(" -NoThinking");
         if (mtp.Checked && m.CanMtp) a.Append(" -Mtp");
         if (web.Checked && File.Exists(McpPath)) a.Append(" -McpConfig \"").Append(McpPath).Append('"');
+        if (m.Xe) { a.Clear(); a.Append(" -Context ").Append(context).Append(" -Port ").Append(port.Value); if (m.XeModel != null) a.Append(" -Model ").Append(m.XeModel); }
+        xeRun = m.Xe;
+        sharedUrl = null;
+        if (share.Checked && !m.Xe)
+        {
+            try { EnsureKey(); }
+            catch (Exception e) { MessageBox.Show(this, "Could not create the key file " + KeyPath + ": " + e.Message, Text); return; }
+            a.Append(" -ListenHost 0.0.0.0 -ApiKeyFile \"").Append(KeyPath).Append('"');
+            var ips = LanAddresses();
+            sharedUrl = ips.Count > 0 ? "http://" + ips[0] + ":" + port.Value : "this PC's network address, port " + port.Value;
+        }
 
         log.Clear();
         userStopped = false;
         try { File.WriteAllText(LogPath, ""); } catch { }
-        AppendLog(DateTime.Now.ToString("HH:mm:ss") + " run-kt-server.ps1" + a);
+        AppendLog(DateTime.Now.ToString("HH:mm:ss") + (m.Xe ? " xe-serve\run-xe-serve.ps1" : " run-kt-server.ps1") + a);
+        if (m.Xe) AppendLog("xe-serve runs in WSL; the spill guard does not watch it (WSL's GPU memory is not listed per process).");
+        if (share.Checked && !m.Xe)
+        {
+            AppendLog("Sharing on the network. Other devices open one of these, with the key from Copy key:");
+            foreach (var ip in LanAddresses()) AppendLog("    http://" + ip + ":" + port.Value + "/   (API: http://" + ip + ":" + port.Value + "/v1)");
+            AppendLog("Programs on this PC need the key too while sharing (the chat page asks for it in Settings).");
+        }
 
-        var si = new ProcessStartInfo("powershell.exe", "-NoProfile -ExecutionPolicy Bypass -File \"" + Script + "\"" + a)
+        var si = new ProcessStartInfo("powershell.exe", "-NoProfile -ExecutionPolicy Bypass -File \"" + (m.Xe ? XeScript : Script) + "\"" + a)
         {
             UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = dir,
             RedirectStandardOutput = true, RedirectStandardError = true,
@@ -643,6 +1111,20 @@ class MainForm : Form
         }
     }
 
+    // only this window's script and the llama-server it started (the spill guard's restart); Stop uses KillAll
+    void KillOwn()
+    {
+        userStopped = true;
+        if (!OwnRunning) return;
+        try
+        {
+            var k = Process.Start(new ProcessStartInfo("taskkill.exe", "/PID " + ps.Id + " /T /F") { UseShellExecute = false, CreateNoWindow = true });
+            k.WaitForExit(15000);
+            ps.WaitForExit(15000);
+        }
+        catch { }
+    }
+
     void KillAll()
     {
         userStopped = true;
@@ -661,6 +1143,22 @@ class MainForm : Form
             try { p.Kill(); p.WaitForExit(15000); } catch { }
             p.Dispose();
         }
+        StopXe();
+    }
+
+    // xe-serve keeps running in WSL when its wsl.exe ends, so Stop ends it there too (only xe-serve's own process)
+    void StopXe()
+    {
+        if (!File.Exists(XeScript)) return;
+        try
+        {
+            var q = Process.Start(new ProcessStartInfo("wsl.exe", "-l --running -q") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, StandardOutputEncoding = Encoding.Unicode });
+            string running = q.StandardOutput.ReadToEnd(); q.WaitForExit(10000);
+            if (running.IndexOf("Ubuntu", StringComparison.OrdinalIgnoreCase) < 0) return;
+            var k = Process.Start(new ProcessStartInfo("powershell.exe", "-NoProfile -ExecutionPolicy Bypass -File \"" + XeScript + "\" -Stop") { UseShellExecute = false, CreateNoWindow = true });
+            k.WaitForExit(20000);
+        }
+        catch { }
     }
 
     void StopServer()
@@ -737,6 +1235,51 @@ class MainForm : Form
             { UseShellExecute = true, WorkingDirectory = Path.GetDirectoryName(s) });
     }
 
+    // ---- sharing on the network ----
+
+    // the key file's text, made on first use: 32 random hex characters, no newline
+    static string EnsureKey()
+    {
+        if (File.Exists(KeyPath))
+        {
+            string k = File.ReadAllText(KeyPath).Trim();
+            if (k.Length >= 16) return k;
+        }
+        var b = new byte[16];
+        using (var rng = new RNGCryptoServiceProvider()) rng.GetBytes(b);
+        string key = BitConverter.ToString(b).Replace("-", "").ToLowerInvariant();
+        File.WriteAllText(KeyPath, key);
+        return key;
+    }
+
+    // IPv4 addresses other devices can reach: adapters that are up and have a gateway (home network), then
+    // Tailscale's 100.64.0.0/10 range; WSL's and Hyper-V's internal adapters have no gateway and are left out
+    static List<string> LanAddresses()
+    {
+        var lan = new List<string>(); var ts = new List<string>();
+        try
+        {
+            foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (ni.OperationalStatus != OperationalStatus.Up || ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+                var props = ni.GetIPProperties();
+                bool gw = false;
+                foreach (var g in props.GatewayAddresses)
+                    if (g.Address.AddressFamily == AddressFamily.InterNetwork && !g.Address.Equals(IPAddress.Any)) gw = true;
+                foreach (var u in props.UnicastAddresses)
+                {
+                    if (u.Address.AddressFamily != AddressFamily.InterNetwork) continue;
+                    var o = u.Address.GetAddressBytes();
+                    if (o[0] == 100 && o[1] >= 64 && o[1] <= 127) ts.Add(u.Address.ToString());
+                    else if (gw) lan.Add(u.Address.ToString());
+                }
+            }
+        }
+        catch { }
+        lan.AddRange(ts);
+        return lan;
+    }
+
     // ---- settings ----
 
     void SaveSettings()
@@ -748,7 +1291,7 @@ class MainForm : Form
             {
                 "preset=" + preset.SelectedIndex, "model=" + m.Name, "gpu=" + (SelectedGpu != null && SelectedGpu.Devs.Count > 0 ? GpuKey(SelectedGpu) : savedGpu),
                 "corr=" + corr.SelectedIndex, "ctx=" + ctx.SelectedIndex, "cache=" + cache.SelectedIndex,
-                "exact=" + exact.Checked, "exactMin=" + exactMin.Value, "noThink=" + noThink.Checked, "mtp=" + mtp.Checked, "web=" + web.Checked, "port=" + port.Value
+                "exact=" + exact.Checked, "exactMin=" + exactMin.Value, "noThink=" + noThink.Checked, "mtp=" + mtp.Checked, "web=" + web.Checked, "port=" + port.Value, "share=" + share.Checked, "helperModel=" + helperModel.SelectedIndex, "comfyGpu=" + (comfyGpu != null ? comfyGpu.SelectedIndex : 0)
             });
         }
         catch { }
@@ -768,12 +1311,15 @@ class MainForm : Form
             if (kv.TryGetValue("corr", out v) && int.TryParse(v, out n) && n >= 0 && n < corr.Items.Count) corr.SelectedIndex = n;
             if (kv.TryGetValue("ctx", out v) && int.TryParse(v, out n) && n >= 0 && n < ctx.Items.Count) ctx.SelectedIndex = n;
             if (kv.TryGetValue("cache", out v) && int.TryParse(v, out n) && n >= 0 && n < cache.Items.Count) cache.SelectedIndex = n;
+            if (kv.TryGetValue("helperModel", out v) && int.TryParse(v, out n) && n >= 0 && n < helperModel.Items.Count) helperModel.SelectedIndex = n;
+            if (kv.TryGetValue("comfyGpu", out v) && int.TryParse(v, out n) && n >= 0 && n < comfyGpu.Items.Count) comfyGpu.SelectedIndex = n;
             if (kv.TryGetValue("exact", out v)) exact.Checked = v == "True";
             if (kv.TryGetValue("exactMin", out v) && int.TryParse(v, out n) && n >= 49 && n <= 2048) exactMin.Value = n;
             if (kv.TryGetValue("noThink", out v)) noThink.Checked = v == "True";
             if (kv.TryGetValue("mtp", out v)) mtp.Checked = v == "True";
             if (kv.TryGetValue("web", out v)) web.Checked = v == "True" && File.Exists(McpPath);
             if (kv.TryGetValue("port", out v) && int.TryParse(v, out n) && n >= 1024 && n <= 65535) port.Value = n;
+            if (kv.TryGetValue("share", out v)) share.Checked = v == "True";
             if (kv.TryGetValue("preset", out v) && int.TryParse(v, out n) && n >= 0 && n < PresetNames.Length) preset.SelectedIndex = n;
         }
         catch { }
